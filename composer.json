@@ -1,0 +1,52 @@
+{
+    "name": "phramecms/database",
+    "description": "Portable database abstraction for PhrameCMS — connection interface, fluent query builder, schema builder, and pluggable drivers.",
+    "type": "library",
+    "license": "MIT",
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://git.itsup.dk/PhrameCMS/core.git"
+        }
+    ],
+    "require": {
+        "php": "^8.5",
+        "phramecms/core": "dev-main"
+    },
+    "require-dev": {
+        "friendsofphp/php-cs-fixer": "^3.95",
+        "infection/infection": "^0.35.12",
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^13.0",
+        "spaze/phpstan-disallowed-calls": "^4.15"
+    },
+    "autoload": {
+        "psr-4": {
+            "Phrame\\Database\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Phrame\\Database\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "allow-plugins": {
+            "infection/extension-installer": true
+        },
+        "sort-packages": true
+    },
+    "scripts": {
+        "lint": "find src tests -type f -name '*.php' -print0 | xargs -0 -r -n1 php -l",
+        "stan": "phpstan analyse --memory-limit=512M",
+        "cs:check": "php-cs-fixer fix --dry-run --diff",
+        "cs:fix": "php-cs-fixer fix",
+        "test": "phpunit",
+        "check": [
+            "@lint",
+            "@stan",
+            "@cs:check",
+            "@test"
+        ]
+    }
+}
