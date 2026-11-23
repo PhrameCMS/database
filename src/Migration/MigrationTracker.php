@@ -1,0 +1,140 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Phrame\Database\Migration;
+
+use DateTimeImmutable;
+use DateTimeZone;
+use Phrame\Database\Contract\ConnectionInterface;
+use Phrame\Database\Contract\MigrationTrackerInterface;
+use Phrame\Database\Contract\SchemaBuilderInterface;
+use Phrame\Database\Exception\DatabaseException;
+use Phrame\Database\Schema\ColumnType;
+use Phrame\Database\Schema\IdentifierValidator;
+use Phrame\Database\Schema\TableBlueprint;
+
+final class MigrationTracker implements MigrationTrackerInterface
+{
+    public const string DEFAULT_TABLE = 'phrame_migrations';
+
+    private readonly SchemaBuilderInterface $schema;
+
+    /**
+     * @throws DatabaseException
+     */
+    public function __construct(
+        private readonly ConnectionInterface $connection,
+        ?SchemaBuilderInterface $schema = null,
+        private readonly string $tableName = self::DEFAULT_TABLE,
+    ) {
+        IdentifierValidator::assertValid($this->tableName, 'table');
+        $this->schema = $schema ?? $connection->schema();
+    }
+
+    /**
+     * Idempotently ensures the migration tracking table exists.
+     *
+     * @throws DatabaseException
+     */
+    public function ensureSchema(): void
+    {
+        if ($this->schema->hasTable($this->tableName)) {
+            return;
+        }
+
+        $this->schema->createTable($this->tableName, static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->column('module', ColumnType::String, length: 128);
+            $table->column('version', ColumnType::String, length: 128);
+            $table->column('applied_at', ColumnType::DateTime);
+            $table->primaryKey('id');
+            $table->uniqueIndex(['module', 'version']);
+        });
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    public function hasRun(string $module, string $version): bool
+    {
+        self::assertNonEmpty($module, 'module');
+        self::assertNonEmpty($version, 'version');
+
+        $this->ensureSchema();
+
+        $row = $this->connection->query()
+            ->table($this->tableName)
+            ->select('id')
+            ->where('module', '=', $module)
+            ->andWhere('version', '=', $version)
+            ->first();
+
+        return $row !== null;
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    public function markRun(string $module, string $version): void
+    {
+        self::assertNonEmpty($module, 'module');
+        self::assertNonEmpty($version, 'version');
+
+        $this->ensureSchema();
+
+        $appliedAt = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d H:i:s');
+
+        $this->connection->query()
+            ->table($this->tableName)
+            ->insert([
+                'module' => $module,
+                'version' => $version,
+                'applied_at' => $appliedAt,
+            ]);
+    }
+
+    /**
+     * @return list<string>
+     * @throws DatabaseException
+     */
+    public function appliedVersions(string $module): array
+    {
+        self::assertNonEmpty($module, 'module');
+
+        $this->ensureSchema();
+
+        $rows = $this->connection->query()
+            ->table($this->tableName)
+            ->select('version')
+            ->where('module', '=', $module)
+            ->orderBy('id', 'ASC')
+            ->get();
+
+        $versions = [];
+        foreach ($rows as $row) {
+            $version = $row['version'] ?? null;
+
+            if (!is_string($version)) {
+                throw new DatabaseException(sprintf(
+                    'Unexpected migration version value of type "%s".',
+                    get_debug_type($version),
+                ));
+            }
+
+            $versions[] = $version;
+        }
+
+        return $versions;
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    private static function assertNonEmpty(string $value, string $label): void
+    {
+        if (trim($value) === '') {
+            throw new DatabaseException(sprintf('Migration %s cannot be empty.', $label));
+        }
+    }
+}

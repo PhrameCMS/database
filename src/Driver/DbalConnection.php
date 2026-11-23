@@ -1,0 +1,311 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Phrame\Database\Driver;
+
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Exception as DbalException;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException as DbalUniqueConstraintViolationException;
+use Doctrine\DBAL\ParameterType;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Doctrine\DBAL\Tools\DsnParser;
+use Phrame\Database\Contract\ConnectionInterface;
+use Phrame\Database\Contract\QueryBuilderInterface;
+use Phrame\Database\Contract\SchemaBuilderInterface;
+use Phrame\Database\Exception\DatabaseException;
+use Phrame\Database\Exception\QueryException;
+use Phrame\Database\Exception\TransactionException;
+use Phrame\Database\Exception\UniqueConstraintViolationException;
+use ReflectionClass;
+use SensitiveParameter;
+use Throwable;
+
+final class DbalConnection implements ConnectionInterface
+{
+    /** @var array<string, string> */
+    private const array SCHEME_MAPPING = [
+        'sqlite' => 'pdo_sqlite',
+        'sqlite3' => 'pdo_sqlite',
+        'pgsql' => 'pdo_pgsql',
+        'postgres' => 'pdo_pgsql',
+        'postgresql' => 'pdo_pgsql',
+        'mysql' => 'pdo_mysql',
+        'mariadb' => 'pdo_mysql',
+    ];
+
+    private function __construct(
+        private readonly Connection $connection,
+    ) {}
+
+    /**
+     * Creates a connection from a DSN string (e.g. "sqlite::memory:", "pgsql://...", "mysql://...").
+     *
+     * @param array<int|string, mixed> $driverOptions
+     * @throws DatabaseException
+     */
+    public static function fromDsn(
+        #[SensitiveParameter]
+        string $dsn,
+        array $driverOptions = [],
+    ): self {
+        if (trim($dsn) === '') {
+            throw new DatabaseException('Database DSN cannot be empty.');
+        }
+
+        try {
+            $params = (new DsnParser(self::SCHEME_MAPPING))->parse($dsn);
+
+            if ($driverOptions !== []) {
+                $params['driverOptions'] = $driverOptions;
+            }
+
+            return new self(DriverManager::getConnection($params));
+        } catch (DbalException $e) {
+            throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+    }
+
+    /**
+     * Wraps an existing Doctrine DBAL connection behind the vendor-neutral ConnectionInterface.
+     */
+    public static function fromDbal(Connection $connection): self
+    {
+        return new self($connection);
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    public function driverName(): string
+    {
+        try {
+            $platform = $this->connection->getDatabasePlatform();
+        } catch (DbalException $e) {
+            throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+
+        return match (true) {
+            $platform instanceof SQLitePlatform => 'sqlite',
+            $platform instanceof PostgreSQLPlatform => 'pgsql',
+            $platform instanceof AbstractMySQLPlatform => 'mysql',
+            default => strtolower(str_replace('Platform', '', (new ReflectionClass($platform))->getShortName())),
+        };
+    }
+
+    /**
+     * @param array<int|string, mixed> $params
+     * @return list<array<string, mixed>>
+     * @throws QueryException
+     */
+    public function select(string $sql, array $params = []): array
+    {
+        [$normalizedParams, $types] = self::normalizeParams($params);
+
+        try {
+            return $this->connection->fetchAllAssociative($sql, $normalizedParams, $types);
+        } catch (DbalException $e) {
+            throw new QueryException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+    }
+
+    /**
+     * @param array<int|string, mixed> $params
+     * @throws QueryException
+     * @throws UniqueConstraintViolationException
+     */
+    public function execute(string $sql, array $params = []): int
+    {
+        [$normalizedParams, $types] = self::normalizeParams($params);
+
+        try {
+            return (int) $this->connection->executeStatement($sql, $normalizedParams, $types);
+        } catch (DbalUniqueConstraintViolationException $e) {
+            throw new UniqueConstraintViolationException($e->getMessage(), (int) $e->getCode(), $e);
+        } catch (DbalException $e) {
+            throw new QueryException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    public function lastInsertId(?string $name = null): string
+    {
+        try {
+            if ($name !== null && $name !== '' && $this->connection->getDatabasePlatform() instanceof PostgreSQLPlatform) {
+                $value = $this->connection->fetchOne('SELECT CURRVAL(?)', [$name], [ParameterType::STRING]);
+
+                if (!is_int($value) && !is_string($value)) {
+                    throw new DatabaseException(sprintf('Unable to resolve sequence value for "%s".', $name));
+                }
+
+                return (string) $value;
+            }
+
+            return (string) $this->connection->lastInsertId();
+        } catch (DbalException $e) {
+            throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+    }
+
+    /**
+     * @throws TransactionException
+     */
+    public function beginTransaction(): void
+    {
+        try {
+            $this->connection->beginTransaction();
+        } catch (DbalException $e) {
+            throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+    }
+
+    /**
+     * @throws TransactionException
+     */
+    public function commit(): void
+    {
+        try {
+            $this->connection->commit();
+        } catch (DbalException $e) {
+            throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+    }
+
+    /**
+     * @throws TransactionException
+     */
+    public function rollback(): void
+    {
+        try {
+            $this->connection->rollBack();
+        } catch (DbalException $e) {
+            throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+    }
+
+    public function inTransaction(): bool
+    {
+        return $this->connection->isTransactionActive();
+    }
+
+    /**
+     * @template T
+     * @param callable(self): T $callback
+     * @return T
+     * @throws Throwable
+     */
+    public function transactional(callable $callback): mixed
+    {
+        $this->beginTransaction();
+
+        try {
+            $result = $callback($this);
+            $this->commit();
+
+            return $result;
+        } catch (Throwable $e) {
+            if ($this->inTransaction()) {
+                try {
+                    $this->rollback();
+                } catch (TransactionException) {
+                    // Preserve the original failure that triggered the rollback.
+                }
+            }
+
+            if ($e instanceof DbalUniqueConstraintViolationException) {
+                throw new UniqueConstraintViolationException($e->getMessage(), (int) $e->getCode(), $e);
+            }
+
+            if ($e instanceof DbalException) {
+                throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
+            }
+
+            throw $e;
+        }
+    }
+
+    public function query(): QueryBuilderInterface
+    {
+        return new DbalQueryBuilder($this, $this->connection);
+    }
+
+    public function schema(): SchemaBuilderInterface
+    {
+        return new DbalSchemaBuilder($this->connection);
+    }
+
+    /**
+     * @param array<int|string, mixed> $params
+     * @return array{list<mixed>, list<ParameterType>}|array{array<string, mixed>, array<string, ParameterType>}
+     * @throws QueryException
+     */
+    private static function normalizeParams(array $params): array
+    {
+        if ($params === []) {
+            return [[], []];
+        }
+
+        $hasIntKeys = false;
+        $hasStringKeys = false;
+
+        foreach ($params as $key => $_value) {
+            if (is_int($key)) {
+                $hasIntKeys = true;
+            } else {
+                $hasStringKeys = true;
+            }
+        }
+
+        if ($hasIntKeys && $hasStringKeys) {
+            throw new QueryException('Query parameters cannot mix positional and named keys.');
+        }
+
+        if ($hasIntKeys) {
+            if (!array_is_list($params)) {
+                throw new QueryException('Positional query parameters must use sequential zero-based integer keys.');
+            }
+
+            $types = [];
+            foreach ($params as $value) {
+                $types[] = self::inferParameterType($value);
+            }
+
+            return [$params, $types];
+        }
+
+        /** @var array<string, mixed> $namedParams */
+        $namedParams = [];
+        /** @var array<string, ParameterType> $types */
+        $types = [];
+
+        foreach ($params as $key => $value) {
+            $name = (string) $key;
+            $namedParams[$name] = $value;
+            $types[$name] = self::inferParameterType($value);
+        }
+
+        return [$namedParams, $types];
+    }
+
+    /**
+     * @throws QueryException
+     */
+    private static function inferParameterType(mixed $value): ParameterType
+    {
+        return match (true) {
+            $value === null => ParameterType::NULL,
+            is_bool($value) => ParameterType::BOOLEAN,
+            is_int($value) => ParameterType::INTEGER,
+            is_string($value), is_float($value) => ParameterType::STRING,
+            default => throw new QueryException(sprintf(
+                'Unsupported query parameter type "%s"; expected scalar or null.',
+                get_debug_type($value),
+            )),
+        };
+    }
+}
