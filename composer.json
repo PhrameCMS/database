@@ -11,6 +11,7 @@
     ],
     "require": {
         "php": "^8.5",
+        "doctrine/dbal": "^4.2",
         "phramecms/core": "dev-main"
     },
     "require-dev": {
