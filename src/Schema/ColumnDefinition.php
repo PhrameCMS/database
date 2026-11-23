@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Schema;
+namespace PhrameCms\Database\Schema;
 
-use Phrame\Database\Exception\SchemaException;
+use PhrameCms\Database\Exception\SchemaException;
 
 final readonly class ColumnDefinition
 {

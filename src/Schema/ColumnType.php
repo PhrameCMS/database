@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Schema;
+namespace PhrameCms\Database\Schema;
 
 enum ColumnType: string
 {

@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Schema;
+namespace PhrameCms\Database\Tests\Schema;
 
-use Phrame\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\ColumnType;
 use PHPUnit\Framework\TestCase;
 
 final class ColumnTypeTest extends TestCase

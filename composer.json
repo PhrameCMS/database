@@ -23,12 +23,12 @@
     },
     "autoload": {
         "psr-4": {
-            "Phrame\\Database\\": "src/"
+            "PhrameCms\\Database\\": "src/"
         }
     },
     "autoload-dev": {
         "psr-4": {
-            "Phrame\\Database\\Tests\\": "tests/"
+            "PhrameCms\\Database\\Tests\\": "tests/"
         }
     },
     "config": {

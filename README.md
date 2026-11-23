@@ -8,17 +8,17 @@ Database abstraction module for **PhrameCMS**, providing portable query building
 - **Fluent `QueryBuilder`**: Safe, dialect-aware `SELECT`, `INSERT`, `UPDATE`, and `DELETE` builders using bound parameters exclusively (never string-interpolated user/agent values).
 - **Portable `SchemaBuilder`**: Declarative DDL for creating, altering, and dropping tables, columns, primary/unique keys, foreign keys, and indexes across database engines — enabling modules like `config`, `user`, and `entity` to manage tables portably.
 - **Pluggable Drivers**:
-  - Internal `doctrine/dbal`-backed SQL driver (`Phrame\Database\Driver\Dbal*`) supporting **SQLite**, **PostgreSQL**, and **MySQL/MariaDB**.
+  - Internal `doctrine/dbal`-backed SQL driver (`PhrameCms\Database\Driver\Dbal*`) supporting **SQLite**, **PostgreSQL**, and **MySQL/MariaDB**.
   - Pure-PHP in-memory driver for ultra-fast, zero-extension unit and integration testing.
 - **Migration Tracking**: Lightweight module-scoped schema version tracking.
 
 ## Zero Vendor Leak Boundary
 
-`phramecms/database` follows the **Hexagonal / Anti-Corruption Layer** pattern: `doctrine/dbal` (`^4.2`) is encapsulated strictly as an **internal SQL driver dependency** behind `Phrame\Database\Contract\*`, avoiding SQL dialect/DDL reinvention with **zero vendor lock-in** across PhrameCMS:
+`phramecms/database` follows the **Hexagonal / Anti-Corruption Layer** pattern: `doctrine/dbal` (`^4.2`) is encapsulated strictly as an **internal SQL driver dependency** behind `PhrameCms\Database\Contract\*`, avoiding SQL dialect/DDL reinvention with **zero vendor lock-in** across PhrameCMS:
 
-- `Doctrine\DBAL\*` classes and exceptions are strictly internal to `Phrame\Database\Driver\Dbal*` (and internal builders).
-- `Doctrine\DBAL\*` types **MUST NEVER** appear in `Phrame\Database\Contract\*`, public DTOs, or public exceptions — always translate DBAL exceptions into `Phrame\Database\Exception\*`.
-- Downstream modules (`config`, `user`, `entity`) **MUST** depend only on `Phrame\Database\Contract\*`.
+- `Doctrine\DBAL\*` classes and exceptions are strictly internal to `PhrameCms\Database\Driver\Dbal*` (and internal builders).
+- `Doctrine\DBAL\*` types **MUST NEVER** appear in `PhrameCms\Database\Contract\*`, public DTOs, or public exceptions — always translate DBAL exceptions into `PhrameCms\Database\Exception\*`.
+- Downstream modules (`config`, `user`, `entity`) **MUST** depend only on `PhrameCms\Database\Contract\*`.
 
 ## Explicitly Out of Scope
 
@@ -29,7 +29,7 @@ Database abstraction module for **PhrameCMS**, providing portable query building
 ## Dependencies
 
 - PHP `^8.5`
-- `doctrine/dbal` (`^4.2`, internal SQL driver dependency — strictly encapsulated behind `Phrame\Database\Contract\*`)
+- `doctrine/dbal` (`^4.2`, internal SQL driver dependency — strictly encapsulated behind `PhrameCms\Database\Contract\*`)
 - `phramecms/core`
 
 ## Ecosystem

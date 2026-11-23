@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests;
+namespace PhrameCms\Database\Tests;
 
 use Composer\Autoload\ClassLoader;
 use Doctrine\DBAL\Connection;
-use Phrame\Core\Kernel;
+use PhrameCms\Core\Kernel;
 use PHPUnit\Framework\TestCase;
 
 final class BootstrapSmokeTest extends TestCase
@@ -22,8 +22,8 @@ final class BootstrapSmokeTest extends TestCase
         self::assertArrayHasKey($vendorDir, $loaders);
 
         $prefixes = $loaders[$vendorDir]->getPrefixesPsr4();
-        self::assertArrayHasKey('Phrame\\Database\\', $prefixes);
-        self::assertArrayHasKey('Phrame\\Database\\Tests\\', $prefixes);
+        self::assertArrayHasKey('PhrameCms\\Database\\', $prefixes);
+        self::assertArrayHasKey('PhrameCms\\Database\\Tests\\', $prefixes);
 
         $expectedSrc = realpath(dirname(__DIR__) . '/src');
         $expectedTests = realpath(dirname(__DIR__) . '/tests');
@@ -32,11 +32,11 @@ final class BootstrapSmokeTest extends TestCase
 
         $srcPaths = array_map(
             static fn(string $path): string|false => realpath($path),
-            $prefixes['Phrame\\Database\\'],
+            $prefixes['PhrameCms\\Database\\'],
         );
         $testsPaths = array_map(
             static fn(string $path): string|false => realpath($path),
-            $prefixes['Phrame\\Database\\Tests\\'],
+            $prefixes['PhrameCms\\Database\\Tests\\'],
         );
 
         self::assertContains($expectedSrc, $srcPaths);

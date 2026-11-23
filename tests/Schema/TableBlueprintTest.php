@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Schema;
+namespace PhrameCms\Database\Tests\Schema;
 
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\IdentifierValidator;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\IdentifierValidator;
+use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 
 final class TableBlueprintTest extends TestCase

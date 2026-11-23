@@ -2,16 +2,16 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Driver;
+namespace PhrameCms\Database\Driver;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Contract\QueryBuilderInterface;
-use Phrame\Database\Exception\QueryException;
-use Phrame\Database\Exception\UniqueConstraintViolationException;
-use Phrame\Database\Schema\IdentifierValidator;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\QueryBuilderInterface;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Schema\IdentifierValidator;
 
 final class DbalQueryBuilder implements QueryBuilderInterface
 {

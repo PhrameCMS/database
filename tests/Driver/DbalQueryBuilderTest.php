@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Driver;
+namespace PhrameCms\Database\Tests\Driver;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\AbstractException;
@@ -12,9 +12,9 @@ use Doctrine\DBAL\Platforms\MySQL80Platform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Query;
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Driver\DbalQueryBuilder;
-use Phrame\Database\Exception\QueryException;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Driver\DbalQueryBuilder;
+use PhrameCms\Database\Exception\QueryException;
 use PHPUnit\Framework\TestCase;
 use stdClass;
 

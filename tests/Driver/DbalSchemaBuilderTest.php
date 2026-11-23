@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Driver;
+namespace PhrameCms\Database\Tests\Driver;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\AbstractException;
@@ -21,10 +21,10 @@ use Doctrine\DBAL\Schema\Name\OptionallyQualifiedName;
 use Doctrine\DBAL\Schema\Table;
 use Doctrine\DBAL\Schema\TableDiff;
 use Doctrine\DBAL\Types\Types;
-use Phrame\Database\Driver\DbalSchemaBuilder;
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Driver\DbalSchemaBuilder;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 
 final class DbalSchemaBuilderTest extends TestCase

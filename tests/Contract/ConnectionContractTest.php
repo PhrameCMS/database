@@ -2,17 +2,17 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Contract;
+namespace PhrameCms\Database\Tests\Contract;
 
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Exception\QueryException;
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Exception\TransactionException;
-use Phrame\Database\Exception\UniqueConstraintViolationException;
-use Phrame\Database\Migration\MigrationTracker;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Exception\TransactionException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Migration\MigrationTracker;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use stdClass;

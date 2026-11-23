@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Driver;
+namespace PhrameCms\Database\Driver;
 
-use Phrame\Database\Contract\SchemaBuilderInterface;
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Schema\IdentifierValidator;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Schema\IdentifierValidator;
+use PhrameCms\Database\Schema\TableBlueprint;
 
 final class InMemorySchemaBuilder implements SchemaBuilderInterface
 {

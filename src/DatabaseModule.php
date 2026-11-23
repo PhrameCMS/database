@@ -2,18 +2,18 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database;
+namespace PhrameCms\Database;
 
 use Closure;
-use Phrame\Core\Contract\ContainerBuilderInterface;
-use Phrame\Core\Contract\ModuleInterface;
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Contract\MigrationTrackerInterface;
-use Phrame\Database\Driver\DbalConnection;
-use Phrame\Database\Driver\InMemoryConnection;
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Migration\MigrationTracker;
-use Phrame\Database\Schema\IdentifierValidator;
+use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\MigrationTrackerInterface;
+use PhrameCms\Database\Driver\DbalConnection;
+use PhrameCms\Database\Driver\InMemoryConnection;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Migration\MigrationTracker;
+use PhrameCms\Database\Schema\IdentifierValidator;
 use Psr\Container\ContainerInterface;
 use SensitiveParameter;
 

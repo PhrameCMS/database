@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Schema;
+namespace PhrameCms\Database\Tests\Schema;
 
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Schema\IndexDefinition;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Schema\IndexDefinition;
 use PHPUnit\Framework\TestCase;
 
 final class IndexDefinitionTest extends TestCase

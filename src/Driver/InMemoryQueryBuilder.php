@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Driver;
+namespace PhrameCms\Database\Driver;
 
-use Phrame\Database\Contract\QueryBuilderInterface;
-use Phrame\Database\Exception\QueryException;
-use Phrame\Database\Exception\UniqueConstraintViolationException;
-use Phrame\Database\Schema\IdentifierValidator;
+use PhrameCms\Database\Contract\QueryBuilderInterface;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Schema\IdentifierValidator;
 
 /**
  * @phpstan-import-type RowData from InMemoryStore

@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Contract;
+namespace PhrameCms\Database\Contract;
 
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Schema\TableBlueprint;
 
 interface SchemaBuilderInterface
 {

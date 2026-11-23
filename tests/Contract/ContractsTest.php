@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Contract;
+namespace PhrameCms\Database\Tests\Contract;
 
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Contract\MigrationTrackerInterface;
-use Phrame\Database\Contract\QueryBuilderInterface;
-use Phrame\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\MigrationTrackerInterface;
+use PhrameCms\Database\Contract\QueryBuilderInterface;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;

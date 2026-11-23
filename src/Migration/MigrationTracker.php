@@ -2,17 +2,17 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Migration;
+namespace PhrameCms\Database\Migration;
 
 use DateTimeImmutable;
 use DateTimeZone;
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Contract\MigrationTrackerInterface;
-use Phrame\Database\Contract\SchemaBuilderInterface;
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\IdentifierValidator;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\MigrationTrackerInterface;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\IdentifierValidator;
+use PhrameCms\Database\Schema\TableBlueprint;
 
 final class MigrationTracker implements MigrationTrackerInterface
 {

@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Contract;
+namespace PhrameCms\Database\Contract;
 
-use Phrame\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\DatabaseException;
 
 interface MigrationTrackerInterface
 {

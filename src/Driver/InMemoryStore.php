@@ -2,18 +2,18 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Driver;
+namespace PhrameCms\Database\Driver;
 
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Exception\QueryException;
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Exception\TransactionException;
-use Phrame\Database\Exception\UniqueConstraintViolationException;
-use Phrame\Database\Schema\ColumnDefinition;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\ForeignKeyDefinition;
-use Phrame\Database\Schema\IndexDefinition;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Exception\TransactionException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Schema\ColumnDefinition;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\ForeignKeyDefinition;
+use PhrameCms\Database\Schema\IndexDefinition;
+use PhrameCms\Database\Schema\TableBlueprint;
 
 /**
  * @internal Pure-PHP table, row, constraint, and transactional snapshot store backing InMemoryConnection.

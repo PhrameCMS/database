@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Schema;
+namespace PhrameCms\Database\Tests\Schema;
 
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Schema\ColumnDefinition;
-use Phrame\Database\Schema\ColumnType;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Schema\ColumnDefinition;
+use PhrameCms\Database\Schema\ColumnType;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 

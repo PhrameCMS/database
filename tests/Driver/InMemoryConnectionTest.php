@@ -2,14 +2,14 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Driver;
+namespace PhrameCms\Database\Tests\Driver;
 
-use Phrame\Database\Driver\InMemoryConnection;
-use Phrame\Database\Exception\QueryException;
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Exception\UniqueConstraintViolationException;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Driver\InMemoryConnection;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 

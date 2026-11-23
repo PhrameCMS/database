@@ -7,13 +7,13 @@
 - `ConnectionInterface` with transactions and parameterized execution
 - Fluent, dialect-aware `QueryBuilder` (always bound parameters — never interpolated values)
 - Portable `SchemaBuilder` (DDL tables, columns, keys, indexes, lightweight migration tracking)
-- Drivers: internal `doctrine/dbal`-backed SQL driver (`Phrame\Database\Driver\Dbal*` for SQLite, PostgreSQL, MySQL/MariaDB) + pure-PHP in-memory driver for zero-extension unit tests
+- Drivers: internal `doctrine/dbal`-backed SQL driver (`PhrameCms\Database\Driver\Dbal*` for SQLite, PostgreSQL, MySQL/MariaDB) + pure-PHP in-memory driver for zero-extension unit tests
 
 ## Zero Vendor Leak Boundary (Hexagonal / Anti-Corruption Layer)
-`phramecms/database` adopts the Hexagonal / Anti-Corruption Layer pattern using `doctrine/dbal` (`^4.2`) solely as an **internal SQL driver dependency** behind `Phrame\Database\Contract\*`:
-- `Doctrine\DBAL\*` classes and exceptions are strictly internal to `Phrame\Database\Driver\Dbal*` (and internal builders).
-- `Doctrine\DBAL\*` types MUST NEVER appear in `Phrame\Database\Contract\*`, public DTOs, or public exceptions (always translate DBAL exceptions into `Phrame\Database\Exception\*`).
-- Downstream modules (`config`, `user`, `entity`) MUST depend only on `Phrame\Database\Contract\*`.
+`phramecms/database` adopts the Hexagonal / Anti-Corruption Layer pattern using `doctrine/dbal` (`^4.2`) solely as an **internal SQL driver dependency** behind `PhrameCms\Database\Contract\*`:
+- `Doctrine\DBAL\*` classes and exceptions are strictly internal to `PhrameCms\Database\Driver\Dbal*` (and internal builders).
+- `Doctrine\DBAL\*` types MUST NEVER appear in `PhrameCms\Database\Contract\*`, public DTOs, or public exceptions (always translate DBAL exceptions into `PhrameCms\Database\Exception\*`).
+- Downstream modules (`config`, `user`, `entity`) MUST depend only on `PhrameCms\Database\Contract\*`.
 
 ## Strict Boundaries (Non-Goals)
 - No ORM, entity modeling, or field definitions (`phramecms/entity`); `doctrine/orm` is NEVER used in PhrameCMS
@@ -21,12 +21,12 @@
 - Never expose raw SQL execution as an AI-callable Operation
 
 ## Dependencies (Early `0.x` Forgejo VCS)
-- `doctrine/dbal` (`^4.2`) — internal SQL driver dependency only (never exposed outside `Phrame\Database\Driver\Dbal*` and internal builders)
+- `doctrine/dbal` (`^4.2`) — internal SQL driver dependency only (never exposed outside `PhrameCms\Database\Driver\Dbal*` and internal builders)
 - `phramecms/core` via `https://git.itsup.dk/PhrameCMS/core.git`
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
-- PSR-4 namespace: `Phrame\Database\` -> `src/`, tests: `Phrame\Database\Tests\` -> `tests/`.
+- PSR-4 namespace: `PhrameCms\Database\` -> `src/`, tests: `PhrameCms\Database\Tests\` -> `tests/`.
 - All unit tests MUST pass using the pure-PHP in-memory driver (zero external DB service required in CI); DBAL/PDO SQL driver tests may run conditionally when extensions are loaded.
 
 ## Workflow & Verification

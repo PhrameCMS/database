@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Driver;
+namespace PhrameCms\Database\Driver;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception as DbalException;
@@ -17,14 +17,14 @@ use Doctrine\DBAL\Schema\Name\UnqualifiedName;
 use Doctrine\DBAL\Schema\PrimaryKeyConstraint;
 use Doctrine\DBAL\Schema\Table;
 use Doctrine\DBAL\Types\Types;
-use Phrame\Database\Contract\SchemaBuilderInterface;
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Schema\ColumnDefinition;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\ForeignKeyDefinition;
-use Phrame\Database\Schema\IdentifierValidator;
-use Phrame\Database\Schema\IndexDefinition;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Schema\ColumnDefinition;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\ForeignKeyDefinition;
+use PhrameCms\Database\Schema\IdentifierValidator;
+use PhrameCms\Database\Schema\IndexDefinition;
+use PhrameCms\Database\Schema\TableBlueprint;
 
 final class DbalSchemaBuilder implements SchemaBuilderInterface
 {

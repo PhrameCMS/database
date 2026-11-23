@@ -2,22 +2,22 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests;
+namespace PhrameCms\Database\Tests;
 
-use Phrame\Core\Contract\ContainerBuilderInterface;
-use Phrame\Core\Contract\ModuleInterface;
-use Phrame\Core\Exception\ContainerException;
-use Phrame\Core\Kernel;
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Contract\MigrationTrackerInterface;
-use Phrame\Database\DatabaseModule;
-use Phrame\Database\Driver\DbalConnection;
-use Phrame\Database\Driver\InMemoryConnection;
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Migration\MigrationTracker;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Core\Exception\ContainerException;
+use PhrameCms\Core\Kernel;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\MigrationTrackerInterface;
+use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Database\Driver\DbalConnection;
+use PhrameCms\Database\Driver\InMemoryConnection;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Migration\MigrationTracker;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use stdClass;

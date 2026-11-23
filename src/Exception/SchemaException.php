@@ -2,6 +2,6 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Exception;
+namespace PhrameCms\Database\Exception;
 
 class SchemaException extends DatabaseException {}

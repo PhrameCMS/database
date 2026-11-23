@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Contract;
+namespace PhrameCms\Database\Contract;
 
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Exception\QueryException;
-use Phrame\Database\Exception\TransactionException;
-use Phrame\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\TransactionException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
 use Throwable;
 
 interface ConnectionInterface

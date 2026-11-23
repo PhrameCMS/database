@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Driver;
+namespace PhrameCms\Database\Tests\Driver;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\AbstractException;
@@ -13,13 +13,13 @@ use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\DBAL\Query;
-use Phrame\Database\Driver\DbalConnection;
-use Phrame\Database\Driver\DbalQueryBuilder;
-use Phrame\Database\Driver\DbalSchemaBuilder;
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Exception\QueryException;
-use Phrame\Database\Exception\TransactionException;
-use Phrame\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Driver\DbalConnection;
+use PhrameCms\Database\Driver\DbalQueryBuilder;
+use PhrameCms\Database\Driver\DbalSchemaBuilder;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\TransactionException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionNamedType;

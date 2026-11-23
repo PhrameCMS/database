@@ -2,14 +2,14 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Driver;
+namespace PhrameCms\Database\Driver;
 
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Contract\QueryBuilderInterface;
-use Phrame\Database\Contract\SchemaBuilderInterface;
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Exception\QueryException;
-use Phrame\Database\Exception\TransactionException;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\QueryBuilderInterface;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\TransactionException;
 use Throwable;
 
 final class InMemoryConnection implements ConnectionInterface

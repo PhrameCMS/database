@@ -2,17 +2,17 @@
 
 declare(strict_types=1);
 
-namespace Phrame\Database\Tests\Migration;
+namespace PhrameCms\Database\Tests\Migration;
 
-use Phrame\Database\Contract\ConnectionInterface;
-use Phrame\Database\Contract\QueryBuilderInterface;
-use Phrame\Database\Contract\SchemaBuilderInterface;
-use Phrame\Database\Exception\DatabaseException;
-use Phrame\Database\Exception\SchemaException;
-use Phrame\Database\Exception\UniqueConstraintViolationException;
-use Phrame\Database\Migration\MigrationTracker;
-use Phrame\Database\Schema\ColumnType;
-use Phrame\Database\Schema\TableBlueprint;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\QueryBuilderInterface;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Migration\MigrationTracker;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 
 final class MigrationTrackerTest extends TestCase
