@@ -1,0 +1,118 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Phrame\Database\Driver;
+
+use Phrame\Database\Contract\ConnectionInterface;
+use Phrame\Database\Contract\QueryBuilderInterface;
+use Phrame\Database\Contract\SchemaBuilderInterface;
+use Phrame\Database\Exception\DatabaseException;
+use Phrame\Database\Exception\QueryException;
+use Phrame\Database\Exception\TransactionException;
+use Throwable;
+
+final class InMemoryConnection implements ConnectionInterface
+{
+    private readonly InMemoryStore $store;
+
+    public function __construct()
+    {
+        $this->store = new InMemoryStore();
+    }
+
+    public function driverName(): string
+    {
+        return 'memory';
+    }
+
+    /**
+     * @param array<int|string, mixed> $params
+     * @return list<array<string, mixed>>
+     * @throws QueryException
+     */
+    public function select(string $sql, array $params = []): array
+    {
+        throw new QueryException('Raw SQL select() is not supported by InMemoryConnection; use query() instead.');
+    }
+
+    /**
+     * @param array<int|string, mixed> $params
+     * @throws QueryException
+     */
+    public function execute(string $sql, array $params = []): int
+    {
+        throw new QueryException('Raw SQL execute() is not supported by InMemoryConnection; use query() or schema() instead.');
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    public function lastInsertId(?string $name = null): string
+    {
+        return $this->store->lastInsertId();
+    }
+
+    /**
+     * @throws TransactionException
+     */
+    public function beginTransaction(): void
+    {
+        $this->store->beginTransaction();
+    }
+
+    /**
+     * @throws TransactionException
+     */
+    public function commit(): void
+    {
+        $this->store->commit();
+    }
+
+    /**
+     * @throws TransactionException
+     */
+    public function rollback(): void
+    {
+        $this->store->rollback();
+    }
+
+    public function inTransaction(): bool
+    {
+        return $this->store->inTransaction();
+    }
+
+    /**
+     * @template T
+     * @param callable(self): T $callback
+     * @return T
+     * @throws Throwable
+     */
+    public function transactional(callable $callback): mixed
+    {
+        $this->beginTransaction();
+
+        try {
+            $result = $callback($this);
+            $this->commit();
+
+            return $result;
+        } catch (Throwable $e) {
+            if ($this->inTransaction()) {
+                $this->rollback();
+            }
+
+            throw $e;
+        }
+    }
+
+    public function query(): QueryBuilderInterface
+    {
+        return new InMemoryQueryBuilder($this->store);
+    }
+
+    public function schema(): SchemaBuilderInterface
+    {
+        return new InMemorySchemaBuilder($this->store);
+    }
+}

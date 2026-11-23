@@ -18,6 +18,7 @@
     <testsuites>
         <testsuite name="unit">
             <directory>tests</directory>
+            <exclude>tests/Contract/ConnectionContractTest.php</exclude>
         </testsuite>
     </testsuites>
 

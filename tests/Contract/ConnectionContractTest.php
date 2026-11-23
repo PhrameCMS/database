@@ -1,0 +1,703 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Phrame\Database\Tests\Contract;
+
+use Phrame\Database\Contract\ConnectionInterface;
+use Phrame\Database\Exception\DatabaseException;
+use Phrame\Database\Exception\QueryException;
+use Phrame\Database\Exception\SchemaException;
+use Phrame\Database\Exception\TransactionException;
+use Phrame\Database\Exception\UniqueConstraintViolationException;
+use Phrame\Database\Migration\MigrationTracker;
+use Phrame\Database\Schema\ColumnType;
+use Phrame\Database\Schema\TableBlueprint;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
+use stdClass;
+
+/**
+ * Shared behavioral parity contract test suite executed identically against
+ * both InMemoryConnection and DbalConnection (SQLite in CI).
+ */
+abstract class ConnectionContractTest extends TestCase
+{
+    protected ConnectionInterface $connection;
+
+    abstract protected function createConnection(): ConnectionInterface;
+
+    abstract protected function expectedDriverName(): string;
+
+    protected function setUp(): void
+    {
+        $this->connection = $this->createConnection();
+    }
+
+    public function testDriverNameMatchesExpectedDriver(): void
+    {
+        self::assertSame($this->expectedDriverName(), $this->connection->driverName());
+    }
+
+    public function testSchemaLifecycleCreateAlterHasTableHasColumnAndDrop(): void
+    {
+        $schema = $this->connection->schema();
+
+        self::assertFalse($schema->hasTable('users'));
+        self::assertFalse($schema->hasColumn('users', 'id'));
+
+        $schema->createTable('users', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->column('email', ColumnType::String, length: 191);
+            $table->column('name', ColumnType::String, length: 120);
+            $table->column('bio', ColumnType::Text, nullable: true);
+            $table->column('score', ColumnType::Float, default: 1.5);
+            $table->column('active', ColumnType::Boolean, default: true);
+            $table->column('created_at', ColumnType::DateTime);
+            $table->column('meta', ColumnType::Json, nullable: true);
+            $table->primaryKey('id');
+            $table->uniqueIndex(['email'], 'uniq_users_email');
+            $table->index(['bio'], 'idx_users_bio');
+        });
+
+        self::assertTrue($schema->hasTable('users'));
+        self::assertTrue($schema->hasColumn('users', 'id'));
+        self::assertTrue($schema->hasColumn('users', 'email'));
+        self::assertTrue($schema->hasColumn('users', 'EMAIL'));
+        self::assertTrue($schema->hasColumn('users', 'bio'));
+        self::assertFalse($schema->hasColumn('users', 'nonexistent'));
+
+        $this->connection->query()->table('users')->insert([
+            'email' => 'alice@example.test',
+            'name' => 'Alice',
+            'bio' => 'Initial bio',
+            'created_at' => '2026-01-01 00:00:00',
+        ]);
+
+        // Alter table: add default & nullable columns, add unique index, and drop an indexed column
+        $schema->alterTable('users', static function (TableBlueprint $table): void {
+            $table->column('role', ColumnType::String, length: 32, default: 'member');
+            $table->column('nickname', ColumnType::String, length: 64, nullable: true);
+            $table->uniqueIndex(['nickname'], 'uniq_users_nickname');
+            $table->dropColumn('bio');
+        });
+
+        self::assertTrue($schema->hasColumn('users', 'role'));
+        self::assertTrue($schema->hasColumn('users', 'nickname'));
+        self::assertFalse($schema->hasColumn('users', 'bio'));
+
+        $alice = $this->connection->query()->table('users')->where('email', '=', 'alice@example.test')->first();
+        self::assertNotNull($alice);
+        self::assertSame('member', $alice['role']);
+        self::assertNull($alice['nickname']);
+        self::assertArrayNotHasKey('bio', $alice);
+        self::assertTrue((bool) $alice['active']);
+        self::assertSame(1.5, $alice['score']);
+
+        // Creating a table referencing users via foreign key works
+        $schema->createTable('posts', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::BigInt, autoIncrement: true);
+            $table->column('user_id', ColumnType::Integer);
+            $table->column('title', ColumnType::String, length: 200);
+            $table->primaryKey('id');
+            $table->foreignKey(['user_id'], 'users', ['id'], 'fk_posts_user', 'CASCADE', 'RESTRICT');
+        });
+        self::assertTrue($schema->hasTable('posts'));
+
+        // dropTableIfExists is idempotent
+        $schema->dropTableIfExists('posts');
+        self::assertFalse($schema->hasTable('posts'));
+        $schema->dropTableIfExists('posts');
+
+        $schema->dropTableIfExists('users');
+        self::assertFalse($schema->hasTable('users'));
+    }
+
+    public function testSchemaErrorsThrowSchemaException(): void
+    {
+        $schema = $this->connection->schema();
+
+        try {
+            $schema->createTable('empty_table', static function (TableBlueprint $table): void {});
+            self::fail('Expected SchemaException for empty table.');
+        } catch (SchemaException) {
+            $this->addToAssertionCount(1);
+        }
+
+        try {
+            $schema->createTable('drop_on_create', static function (TableBlueprint $table): void {
+                $table->column('id', ColumnType::Integer);
+                $table->dropColumn('old_col');
+            });
+            self::fail('Expected SchemaException for dropColumn during createTable.');
+        } catch (SchemaException) {
+            $this->addToAssertionCount(1);
+        }
+
+        try {
+            $schema->alterTable('missing_table', static function (TableBlueprint $table): void {
+                $table->column('x', ColumnType::Integer);
+            });
+            self::fail('Expected SchemaException for alterTable on missing table.');
+        } catch (SchemaException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $schema->createTable('items', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+        });
+
+        try {
+            $schema->createTable('items', static function (TableBlueprint $table): void {
+                $table->column('id', ColumnType::Integer);
+            });
+            self::fail('Expected SchemaException for duplicate createTable.');
+        } catch (SchemaException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    public function testCrudInsertUpdateDeleteAndLastInsertId(): void
+    {
+        // Calling lastInsertId() before any insert throws DatabaseException
+        try {
+            $this->connection->lastInsertId();
+            self::fail('Expected DatabaseException before first insert.');
+        } catch (DatabaseException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $this->createArticlesTable();
+
+        $affected = $this->connection->query()->table('articles')->insert([
+            'title' => 'First Article',
+            'status' => 'draft',
+            'views' => 10,
+            'published_at' => null,
+        ]);
+        self::assertSame(1, $affected);
+        self::assertSame('1', $this->connection->lastInsertId());
+
+        $this->connection->query()->table('articles')->insert([
+            'title' => 'Second Article',
+            'status' => 'published',
+            'views' => 50,
+            'published_at' => '2026-01-02 12:00:00',
+        ]);
+        self::assertSame('2', $this->connection->lastInsertId());
+
+        // Select specific columns, wildcard, and reset
+        $projected = $this->connection->query()
+            ->table('articles')
+            ->select('id', 'title')
+            ->orderBy('id', 'ASC')
+            ->get();
+        self::assertSame([
+            ['id' => 1, 'title' => 'First Article'],
+            ['id' => 2, 'title' => 'Second Article'],
+        ], $projected);
+
+        $wildcard = $this->connection->query()->table('articles')->select('*')->orderBy('id', 'ASC')->get();
+        self::assertCount(2, $wildcard);
+        self::assertArrayHasKey('status', $wildcard[0]);
+        self::assertArrayHasKey('published_at', $wildcard[0]);
+
+        $reset = $this->connection->query()->table('articles')->select('id')->select()->orderBy('id', 'ASC')->get();
+        self::assertArrayHasKey('views', $reset[0]);
+
+        // Update matching and non-matching rows
+        $updated = $this->connection->query()
+            ->table('articles')
+            ->where('status', '=', 'draft')
+            ->update([
+                'status' => 'published',
+                'views' => 25,
+                'published_at' => '2026-01-03 09:00:00',
+            ]);
+        self::assertSame(1, $updated);
+
+        $updatedNone = $this->connection->query()
+            ->table('articles')
+            ->where('status', '=', 'nonexistent')
+            ->update(['views' => 999]);
+        self::assertSame(0, $updatedNone);
+
+        $firstRow = $this->connection->query()->table('articles')->where('id', '=', 1)->first();
+        self::assertNotNull($firstRow);
+        self::assertSame('published', $firstRow['status']);
+        self::assertSame(25, $firstRow['views']);
+        self::assertSame('2026-01-03 09:00:00', $firstRow['published_at']);
+
+        // Delete matching and delete all
+        $deleted = $this->connection->query()->table('articles')->where('id', '=', 2)->delete();
+        self::assertSame(1, $deleted);
+        self::assertSame(1, $this->connection->query()->table('articles')->count());
+
+        $deletedRemaining = $this->connection->query()->table('articles')->delete();
+        self::assertSame(1, $deletedRemaining);
+        self::assertSame(0, $this->connection->query()->table('articles')->count());
+    }
+
+    public function testFilteringOperatorsNullSemanticsAndBooleanPrecedence(): void
+    {
+        $this->createArticlesTable();
+        $this->seedArticles();
+
+        // Equality, inequality, range comparisons
+        $eq = $this->connection->query()->table('articles')->where('status', '=', 'published')->orderBy('id')->get();
+        self::assertSame(['Alpha Guide', 'Gamma Guide'], array_column($eq, 'title'));
+
+        $neq = $this->connection->query()->table('articles')->where('status', '!=', 'published')->orderBy('id')->get();
+        self::assertSame(['Beta Draft', 'Delta Notes'], array_column($neq, 'title'));
+
+        $lt = $this->connection->query()->table('articles')->where('views', '<', 50)->orderBy('views')->get();
+        self::assertSame(['Beta Draft'], array_column($lt, 'title'));
+
+        $lte = $this->connection->query()->table('articles')->where('views', '<=', 50)->orderBy('views')->get();
+        self::assertSame(['Beta Draft', 'Delta Notes'], array_column($lte, 'title'));
+
+        $gt = $this->connection->query()->table('articles')->where('views', '>', 100)->orderBy('views')->get();
+        self::assertSame(['Gamma Guide'], array_column($gt, 'title'));
+
+        $gte = $this->connection->query()->table('articles')->where('views', '>=', 100)->orderBy('views')->get();
+        self::assertSame(['Alpha Guide', 'Gamma Guide'], array_column($gte, 'title'));
+
+        // IN (non-empty and empty)
+        $in = $this->connection->query()
+            ->table('articles')
+            ->where('status', 'in', ['draft', 'archived'])
+            ->orderBy('id')
+            ->get();
+        self::assertSame(['Beta Draft', 'Delta Notes'], array_column($in, 'title'));
+
+        self::assertSame(
+            [],
+            $this->connection->query()->table('articles')->where('id', 'IN', [])->get(),
+        );
+
+        // LIKE (prefix, suffix, contains, single-char wildcard, case-insensitive)
+        $suffix = $this->connection->query()
+            ->table('articles')
+            ->where('title', 'LIKE', '%Guide')
+            ->orderBy('views', 'DESC')
+            ->get();
+        self::assertSame(['Gamma Guide', 'Alpha Guide'], array_column($suffix, 'title'));
+
+        $singleChar = $this->connection->query()
+            ->table('articles')
+            ->where('title', 'like', 'B_ta%')
+            ->get();
+        self::assertSame(['Beta Draft'], array_column($singleChar, 'title'));
+
+        $caseInsensitive = $this->connection->query()
+            ->table('articles')
+            ->where('title', 'LIKE', '%delta%')
+            ->get();
+        self::assertSame(['Delta Notes'], array_column($caseInsensitive, 'title'));
+
+        // IS NULL, IS NOT NULL, and SQL NULL semantics (NULL != 'x' must NOT match NULL rows)
+        $nullRows = $this->connection->query()->table('articles')->where('published_at', 'IS NULL')->get();
+        self::assertSame(['Beta Draft'], array_column($nullRows, 'title'));
+
+        $nonNullRows = $this->connection->query()
+            ->table('articles')
+            ->where('published_at', 'IS NOT NULL')
+            ->orderBy('id')
+            ->get();
+        self::assertSame(['Alpha Guide', 'Gamma Guide', 'Delta Notes'], array_column($nonNullRows, 'title'));
+
+        $neqNullColumn = $this->connection->query()
+            ->table('articles')
+            ->where('published_at', '!=', '2026-01-01 10:00:00')
+            ->orderBy('id')
+            ->get();
+        self::assertSame(['Gamma Guide', 'Delta Notes'], array_column($neqNullColumn, 'title'));
+
+        $likeNullColumn = $this->connection->query()
+            ->table('articles')
+            ->where('published_at', 'LIKE', '%')
+            ->orderBy('id')
+            ->get();
+        self::assertSame(['Alpha Guide', 'Gamma Guide', 'Delta Notes'], array_column($likeNullColumn, 'title'));
+
+        // SQL precedence: AND binds tighter than OR:
+        // (status = 'published' AND views > 200) OR (status = 'draft' AND views < 10)
+        $precedence = $this->connection->query()
+            ->table('articles')
+            ->where('status', '=', 'published')
+            ->andWhere('views', '>', 200)
+            ->orWhere('status', '=', 'draft')
+            ->andWhere('views', '<', 10)
+            ->orderBy('id')
+            ->get();
+        self::assertSame(['Beta Draft', 'Gamma Guide'], array_column($precedence, 'title'));
+    }
+
+    public function testSortingPaginationFirstAndCount(): void
+    {
+        $this->createArticlesTable();
+        $this->seedArticles();
+
+        // Multi-column ORDER BY
+        $multiSort = $this->connection->query()
+            ->table('articles')
+            ->orderBy('status', 'ASC')
+            ->orderBy('views', 'DESC')
+            ->get();
+        self::assertSame(
+            ['Delta Notes', 'Beta Draft', 'Gamma Guide', 'Alpha Guide'],
+            array_column($multiSort, 'title'),
+        );
+
+        // ORDER BY on nullable column: NULLS FIRST in ASC, NULLS LAST in DESC
+        $ascNulls = $this->connection->query()
+            ->table('articles')
+            ->orderBy('published_at', 'ASC')
+            ->get();
+        self::assertSame('Beta Draft', $ascNulls[0]['title']);
+
+        $descNulls = $this->connection->query()
+            ->table('articles')
+            ->orderBy('published_at', 'DESC')
+            ->get();
+        self::assertSame('Beta Draft', $descNulls[3]['title']);
+
+        // LIMIT + OFFSET
+        $page = $this->connection->query()
+            ->table('articles')
+            ->orderBy('views', 'ASC')
+            ->limit(2)
+            ->offset(1)
+            ->get();
+        self::assertSame(['Delta Notes', 'Alpha Guide'], array_column($page, 'title'));
+
+        // OFFSET without LIMIT
+        $tail = $this->connection->query()
+            ->table('articles')
+            ->orderBy('views', 'ASC')
+            ->offset(2)
+            ->get();
+        self::assertSame(['Alpha Guide', 'Gamma Guide'], array_column($tail, 'title'));
+
+        // LIMIT 0
+        self::assertSame(
+            [],
+            $this->connection->query()->table('articles')->limit(0)->get(),
+        );
+
+        // first() respects orderBy and offset, does not mutate builder limit, and handles empty / limit(0)
+        $builder = $this->connection->query()
+            ->table('articles')
+            ->orderBy('views', 'DESC')
+            ->limit(3);
+
+        $first = $builder->first();
+        self::assertNotNull($first);
+        self::assertSame('Gamma Guide', $first['title']);
+        self::assertCount(3, $builder->get());
+
+        $second = $this->connection->query()
+            ->table('articles')
+            ->orderBy('views', 'DESC')
+            ->offset(1)
+            ->first();
+        self::assertNotNull($second);
+        self::assertSame('Alpha Guide', $second['title']);
+
+        self::assertNull($this->connection->query()->table('articles')->limit(0)->first());
+        self::assertNull(
+            $this->connection->query()->table('articles')->where('status', '=', 'missing')->first(),
+        );
+
+        // count() respects WHERE and ignores ORDER BY / LIMIT / OFFSET
+        $count = $this->connection->query()
+            ->table('articles')
+            ->where('views', '>=', 50)
+            ->orderBy('views', 'DESC')
+            ->limit(1)
+            ->offset(2)
+            ->count();
+        self::assertSame(3, $count);
+    }
+
+    public function testUniqueConstraintViolationOnInsertAndUpdate(): void
+    {
+        $this->connection->schema()->createTable('members', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->column('email', ColumnType::String, length: 191);
+            $table->column('tenant', ColumnType::String, length: 64);
+            $table->column('handle', ColumnType::String, length: 64);
+            $table->column('external_id', ColumnType::String, length: 64, nullable: true);
+            $table->primaryKey('id');
+            $table->uniqueIndex(['email'], 'uniq_members_email');
+            $table->uniqueIndex(['tenant', 'handle'], 'uniq_members_tenant_handle');
+            $table->uniqueIndex(['external_id'], 'uniq_members_external_id');
+        });
+
+        $this->connection->query()->table('members')->insert([
+            'email' => 'alice@example.test',
+            'tenant' => 'acme',
+            'handle' => 'alice',
+            'external_id' => null,
+        ]);
+
+        // Multiple NULLs in a unique column are permitted by SQL standard
+        $this->connection->query()->table('members')->insert([
+            'email' => 'bob@example.test',
+            'tenant' => 'acme',
+            'handle' => 'bob',
+            'external_id' => null,
+        ]);
+        self::assertSame(2, $this->connection->query()->table('members')->count());
+
+        // Single-column unique violation on INSERT
+        try {
+            $this->connection->query()->table('members')->insert([
+                'email' => 'alice@example.test',
+                'tenant' => 'acme',
+                'handle' => 'alice2',
+            ]);
+            self::fail('Expected UniqueConstraintViolationException on duplicate email.');
+        } catch (UniqueConstraintViolationException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Composite unique violation on INSERT
+        try {
+            $this->connection->query()->table('members')->insert([
+                'email' => 'other@example.test',
+                'tenant' => 'acme',
+                'handle' => 'alice',
+            ]);
+            self::fail('Expected UniqueConstraintViolationException on duplicate composite key.');
+        } catch (UniqueConstraintViolationException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Primary key violation on INSERT
+        try {
+            $this->connection->query()->table('members')->insert([
+                'id' => 1,
+                'email' => 'pk@example.test',
+                'tenant' => 'acme',
+                'handle' => 'pk_dup',
+            ]);
+            self::fail('Expected UniqueConstraintViolationException on duplicate primary key.');
+        } catch (UniqueConstraintViolationException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Unique violation on UPDATE must throw and remain atomic
+        try {
+            $this->connection->query()
+                ->table('members')
+                ->where('handle', '=', 'bob')
+                ->update(['email' => 'alice@example.test']);
+            self::fail('Expected UniqueConstraintViolationException on duplicate email update.');
+        } catch (UniqueConstraintViolationException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $bob = $this->connection->query()->table('members')->where('handle', '=', 'bob')->first();
+        self::assertNotNull($bob);
+        self::assertSame('bob@example.test', $bob['email']);
+    }
+
+    public function testInvalidOperatorsIdentifiersAndArgumentsThrowQueryOrSchemaException(): void
+    {
+        $this->createArticlesTable();
+
+        foreach (['<>', 'REGEXP', '= 1 OR 1=1 --', 'NOT IN', ''] as $operator) {
+            try {
+                $this->connection->query()->table('articles')->where('title', $operator, 'x');
+                self::fail('Expected QueryException for disallowed operator: ' . $operator);
+            } catch (QueryException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        $invalidQueryCalls = [
+            'unsafe table' => fn(): mixed => $this->connection->query()->table('articles; DROP TABLE articles'),
+            'unsafe select column' => fn(): mixed => $this->connection->query()->table('articles')->select('bad col'),
+            'unsafe where column' => fn(): mixed => $this->connection->query()->table('articles')->where('bad col', '=', 1),
+            'IS NULL with value' => fn(): mixed => $this->connection->query()->table('articles')->where('published_at', 'IS NULL', 'val'),
+            'IN with non-array' => fn(): mixed => $this->connection->query()->table('articles')->where('id', 'IN', 'not-array'),
+            'IN with non-scalar element' => fn(): mixed => $this->connection->query()->table('articles')->where('id', 'IN', [1, ['nested']]),
+            'equals with null' => fn(): mixed => $this->connection->query()->table('articles')->where('id', '=', null),
+            'invalid orderBy direction' => fn(): mixed => $this->connection->query()->table('articles')->orderBy('id', 'RANDOM'),
+            'negative limit' => fn(): mixed => $this->connection->query()->table('articles')->limit(-1),
+            'negative offset' => fn(): mixed => $this->connection->query()->table('articles')->offset(-1),
+            'get without table' => fn(): mixed => $this->connection->query()->get(),
+            'first without table' => fn(): mixed => $this->connection->query()->first(),
+            'count without table' => fn(): mixed => $this->connection->query()->count(),
+            'insert without table' => fn(): mixed => $this->connection->query()->insert(['title' => 'x']),
+            'update without table' => fn(): mixed => $this->connection->query()->update(['title' => 'x']),
+            'delete without table' => fn(): mixed => $this->connection->query()->delete(),
+            'empty insert' => fn(): mixed => $this->connection->query()->table('articles')->insert([]),
+            'empty update' => fn(): mixed => $this->connection->query()->table('articles')->update([]),
+            'non-scalar insert value' => fn(): mixed => $this->connection->query()->table('articles')->insert(['title' => new stdClass()]),
+            'non-scalar update value' => fn(): mixed => $this->connection->query()->table('articles')->update(['title' => ['nested']]),
+            'missing table' => fn(): mixed => $this->connection->query()->table('missing_table')->get(),
+            'missing insert column' => fn(): mixed => $this->connection->query()->table('articles')->insert(['missing_col' => 1]),
+            'missing update column' => fn(): mixed => $this->connection->query()->table('articles')->update(['missing_col' => 1]),
+        ];
+
+        foreach ($invalidQueryCalls as $label => $call) {
+            try {
+                $call();
+                self::fail('Expected QueryException for: ' . $label);
+            } catch (QueryException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        try {
+            $this->connection->schema()->hasTable('users; DROP TABLE users');
+            self::fail('Expected SchemaException for unsafe table identifier.');
+        } catch (SchemaException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    public function testTransactionCommitAndRollbackSemantics(): void
+    {
+        $this->connection->schema()->createTable('ledger', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->column('entry', ColumnType::String, length: 64);
+            $table->primaryKey('id');
+        });
+
+        self::assertFalse($this->connection->inTransaction());
+
+        // transactional() commits on success and returns callback result
+        $result = $this->connection->transactional(static function (ConnectionInterface $conn): string {
+            self::assertTrue($conn->inTransaction());
+            $conn->query()->table('ledger')->insert(['entry' => 'committed']);
+
+            return 'ok';
+        });
+
+        self::assertSame('ok', $result);
+        self::assertFalse($this->connection->inTransaction());
+        self::assertSame(1, $this->connection->query()->table('ledger')->count());
+
+        // transactional() rolls back on Throwable and rethrows original exception
+        try {
+            $this->connection->transactional(static function (ConnectionInterface $conn): void {
+                $conn->query()->table('ledger')->insert(['entry' => 'aborted']);
+
+                throw new RuntimeException('abort transaction');
+            });
+        } catch (RuntimeException $e) {
+            self::assertSame('abort transaction', $e->getMessage());
+        }
+
+        self::assertFalse($this->connection->inTransaction());
+        self::assertSame(1, $this->connection->query()->table('ledger')->count());
+
+        // Manual beginTransaction + commit
+        $this->connection->beginTransaction();
+        self::assertTrue($this->connection->inTransaction());
+        $this->connection->query()->table('ledger')->insert(['entry' => 'manual_commit']);
+        $this->connection->commit();
+        self::assertFalse($this->connection->inTransaction());
+        self::assertSame(2, $this->connection->query()->table('ledger')->count());
+
+        // Manual beginTransaction + rollback
+        $this->connection->beginTransaction();
+        $this->connection->query()->table('ledger')->insert(['entry' => 'manual_rollback']);
+        self::assertSame(3, $this->connection->query()->table('ledger')->count());
+        $this->connection->rollback();
+        self::assertFalse($this->connection->inTransaction());
+        self::assertSame(2, $this->connection->query()->table('ledger')->count());
+
+        // commit() and rollback() outside an active transaction throw TransactionException
+        try {
+            $this->connection->commit();
+            self::fail('Expected TransactionException on commit outside transaction.');
+        } catch (TransactionException) {
+            $this->addToAssertionCount(1);
+        }
+
+        try {
+            $this->connection->rollback();
+            self::fail('Expected TransactionException on rollback outside transaction.');
+        } catch (TransactionException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    public function testMigrationTrackerWorksEndToEnd(): void
+    {
+        $tracker = new MigrationTracker($this->connection);
+
+        $tracker->ensureSchema();
+        $tracker->ensureSchema();
+        self::assertTrue($this->connection->schema()->hasTable(MigrationTracker::DEFAULT_TABLE));
+
+        self::assertFalse($tracker->hasRun('core', '0001_init'));
+        self::assertSame([], $tracker->appliedVersions('core'));
+
+        $tracker->markRun('core', '0002_second');
+        $tracker->markRun('user', '0001_users');
+        $tracker->markRun('core', '0001_first');
+
+        self::assertTrue($tracker->hasRun('core', '0002_second'));
+        self::assertTrue($tracker->hasRun('core', '0001_first'));
+        self::assertTrue($tracker->hasRun('user', '0001_users'));
+        self::assertFalse($tracker->hasRun('user', '0002_second'));
+
+        // Chronological order by insertion (id ASC), not lexicographical
+        self::assertSame(['0002_second', '0001_first'], $tracker->appliedVersions('core'));
+        self::assertSame(['0001_users'], $tracker->appliedVersions('user'));
+
+        $this->expectException(UniqueConstraintViolationException::class);
+        $tracker->markRun('core', '0002_second');
+    }
+
+    private function createArticlesTable(): void
+    {
+        $this->connection->schema()->createTable('articles', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->column('title', ColumnType::String, length: 120);
+            $table->column('status', ColumnType::String, length: 32);
+            $table->column('views', ColumnType::Integer);
+            $table->column('published_at', ColumnType::DateTime, nullable: true);
+            $table->primaryKey('id');
+        });
+    }
+
+    private function seedArticles(): void
+    {
+        $rows = [
+            [
+                'title' => 'Alpha Guide',
+                'status' => 'published',
+                'views' => 100,
+                'published_at' => '2026-01-01 10:00:00',
+            ],
+            [
+                'title' => 'Beta Draft',
+                'status' => 'draft',
+                'views' => 5,
+                'published_at' => null,
+            ],
+            [
+                'title' => 'Gamma Guide',
+                'status' => 'published',
+                'views' => 250,
+                'published_at' => '2026-01-02 10:00:00',
+            ],
+            [
+                'title' => 'Delta Notes',
+                'status' => 'archived',
+                'views' => 50,
+                'published_at' => '2026-01-03 10:00:00',
+            ],
+        ];
+
+        foreach ($rows as $row) {
+            $this->connection->query()->table('articles')->insert($row);
+        }
+    }
+}
