@@ -7,13 +7,16 @@ namespace PhrameCms\Database;
 use Closure;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Core\Contract\TaggedContainerInterface;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\MigrationTrackerInterface;
+use PhrameCms\Database\Contract\SchemaInstallerInterface;
 use PhrameCms\Database\Driver\DbalConnection;
 use PhrameCms\Database\Driver\InMemoryConnection;
 use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Database\Migration\MigrationTracker;
 use PhrameCms\Database\Schema\IdentifierValidator;
+use PhrameCms\Database\Schema\SchemaInstallRunner;
 use Psr\Container\ContainerInterface;
 use SensitiveParameter;
 
@@ -104,6 +107,36 @@ final class DatabaseModule implements ModuleInterface
             },
         );
         $builder->alias(MigrationTrackerInterface::class, MigrationTracker::class);
+
+        $builder->singleton(
+            SchemaInstallRunner::class,
+            static function (ContainerInterface $container): SchemaInstallRunner {
+                if (!$container instanceof TaggedContainerInterface) {
+                    throw new DatabaseException(sprintf(
+                        'Container must implement %s to discover services tagged "%s".',
+                        TaggedContainerInterface::class,
+                        SchemaInstallerInterface::SERVICE_TAG,
+                    ));
+                }
+
+                $installers = [];
+
+                foreach ($container->tagged(SchemaInstallerInterface::SERVICE_TAG) as $service) {
+                    if (!$service instanceof SchemaInstallerInterface) {
+                        throw new DatabaseException(sprintf(
+                            'Service tagged "%s" must implement %s, got %s.',
+                            SchemaInstallerInterface::SERVICE_TAG,
+                            SchemaInstallerInterface::class,
+                            get_debug_type($service),
+                        ));
+                    }
+
+                    $installers[] = $service;
+                }
+
+                return new SchemaInstallRunner($installers);
+            },
+        );
     }
 
     public function boot(ContainerInterface $container): void {}

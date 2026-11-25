@@ -8,6 +8,7 @@ use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\MigrationTrackerInterface;
 use PhrameCms\Database\Contract\QueryBuilderInterface;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Contract\SchemaInstallerInterface;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -25,6 +26,7 @@ final class ContractsTest extends TestCase
             QueryBuilderInterface::class,
             SchemaBuilderInterface::class,
             MigrationTrackerInterface::class,
+            SchemaInstallerInterface::class,
         ] as $interface) {
             self::assertTrue(interface_exists($interface), $interface . ' should exist.');
         }
@@ -127,6 +129,27 @@ final class ContractsTest extends TestCase
         self::assertSame($expectedMethods, $actualMethods);
     }
 
+    public function testSchemaInstallerInterfaceExposesRequiredMethodsAndServiceTag(): void
+    {
+        self::assertSame('phrame.schema_installer', SchemaInstallerInterface::SERVICE_TAG);
+
+        $reflection = new ReflectionClass(SchemaInstallerInterface::class);
+
+        $expectedMethods = [
+            'name',
+            'tables',
+            'isInstalled',
+            'install',
+        ];
+
+        $actualMethods = array_map(
+            static fn(\ReflectionMethod $method): string => $method->getName(),
+            $reflection->getMethods(),
+        );
+
+        self::assertSame($expectedMethods, $actualMethods);
+    }
+
     public function testZeroDoctrineTypesLeakInPublicNamespaces(): void
     {
         $root = dirname(__DIR__, 2);
@@ -168,6 +191,7 @@ final class ContractsTest extends TestCase
             QueryBuilderInterface::class,
             SchemaBuilderInterface::class,
             MigrationTrackerInterface::class,
+            SchemaInstallerInterface::class,
         ] as $interface) {
             $reflection = new ReflectionClass($interface);
 

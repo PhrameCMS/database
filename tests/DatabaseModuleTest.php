@@ -10,6 +10,8 @@ use PhrameCms\Core\Exception\ContainerException;
 use PhrameCms\Core\Kernel;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\MigrationTrackerInterface;
+use PhrameCms\Database\Contract\SchemaBuilderInterface;
+use PhrameCms\Database\Contract\SchemaInstallerInterface;
 use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Database\Driver\DbalConnection;
 use PhrameCms\Database\Driver\InMemoryConnection;
@@ -17,6 +19,7 @@ use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Database\Exception\SchemaException;
 use PhrameCms\Database\Migration\MigrationTracker;
 use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\SchemaInstallRunner;
 use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
@@ -206,6 +209,233 @@ final class DatabaseModuleTest extends TestCase
         } catch (ContainerException $e) {
             self::assertInstanceOf(DatabaseException::class, $e->getPrevious());
             self::assertStringContainsString('must implement', $e->getPrevious()->getMessage());
+        }
+    }
+
+    public function testSchemaInstallRunnerDiscoversTaggedInstallersInPriorityOrder(): void
+    {
+        $executionOrder = [];
+
+        $makeInstaller = static function (
+            SchemaBuilderInterface $schema,
+            string $name,
+            array $tables,
+        ) use (&$executionOrder): SchemaInstallerInterface {
+            /** @var list<string> $tables */
+            return new class ($schema, $name, $tables, $executionOrder) implements SchemaInstallerInterface {
+                /**
+                 * @param list<string> $tables
+                 * @param list<string> $executionOrder
+                 */
+                public function __construct(
+                    private readonly SchemaBuilderInterface $schema,
+                    private readonly string $name,
+                    private readonly array $tables,
+                    public array &$executionOrder,
+                ) {}
+
+                public function name(): string
+                {
+                    return $this->name;
+                }
+
+                /**
+                 * @return list<string>
+                 */
+                public function tables(): array
+                {
+                    return $this->tables;
+                }
+
+                public function isInstalled(): bool
+                {
+                    foreach ($this->tables as $table) {
+                        if (!$this->schema->hasTable($table)) {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+
+                public function install(): void
+                {
+                    $this->executionOrder[] = $this->name;
+
+                    foreach ($this->tables as $tableName) {
+                        if (!$this->schema->hasTable($tableName)) {
+                            $this->schema->createTable($tableName, static function (TableBlueprint $table): void {
+                                $table->column('id', ColumnType::Integer, autoIncrement: true);
+                                $table->primaryKey('id');
+                            });
+                        }
+                    }
+                }
+            };
+        };
+
+        $customModule = new class ($makeInstaller) implements ModuleInterface {
+            /**
+             * @param \Closure(SchemaBuilderInterface, string, list<string>): SchemaInstallerInterface $makeInstaller
+             */
+            public function __construct(
+                private readonly \Closure $makeInstaller,
+            ) {}
+
+            public function name(): string
+            {
+                return 'acme.shop';
+            }
+
+            public function dependencies(): array
+            {
+                return [DatabaseModule::NAME];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $makeInstaller = $this->makeInstaller;
+
+                $builder->singleton(
+                    'installer.low',
+                    static function (ContainerInterface $container) use ($makeInstaller): SchemaInstallerInterface {
+                        $connection = $container->get(ConnectionInterface::class);
+                        assert($connection instanceof ConnectionInterface);
+
+                        return $makeInstaller($connection->schema(), 'acme.low', ['low_table']);
+                    },
+                );
+                $builder->tag('installer.low', SchemaInstallerInterface::SERVICE_TAG, priority: 10);
+
+                $builder->singleton(
+                    'installer.high',
+                    static function (ContainerInterface $container) use ($makeInstaller): SchemaInstallerInterface {
+                        $connection = $container->get(ConnectionInterface::class);
+                        assert($connection instanceof ConnectionInterface);
+
+                        return $makeInstaller($connection->schema(), 'acme.high', ['high_table']);
+                    },
+                );
+                $builder->tag('installer.high', SchemaInstallerInterface::SERVICE_TAG, priority: 100);
+
+                $builder->singleton(
+                    'installer.default',
+                    static function (ContainerInterface $container) use ($makeInstaller): SchemaInstallerInterface {
+                        $connection = $container->get(ConnectionInterface::class);
+                        assert($connection instanceof ConnectionInterface);
+
+                        return $makeInstaller($connection->schema(), 'acme.default', ['default_table']);
+                    },
+                    [SchemaInstallerInterface::SERVICE_TAG],
+                );
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $connection = new InMemoryConnection();
+        $kernel = new Kernel([new DatabaseModule($connection), $customModule]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+        self::assertTrue($container->has(SchemaInstallRunner::class));
+
+        $runner = $container->get(SchemaInstallRunner::class);
+        self::assertInstanceOf(SchemaInstallRunner::class, $runner);
+        self::assertSame($runner, $container->get(SchemaInstallRunner::class));
+
+        $report = $runner->installAll();
+
+        self::assertSame(['acme.high', 'acme.low', 'acme.default'], $executionOrder);
+        self::assertSame(['acme.high', 'acme.low', 'acme.default'], $report->installers);
+        self::assertSame(['high_table', 'low_table', 'default_table'], $report->tables);
+        self::assertTrue($connection->schema()->hasTable('high_table'));
+        self::assertTrue($connection->schema()->hasTable('low_table'));
+        self::assertTrue($connection->schema()->hasTable('default_table'));
+    }
+
+    public function testSchemaInstallRunnerRejectsMisTaggedServiceWithDatabaseException(): void
+    {
+        $badTagModule = new class implements ModuleInterface {
+            public function name(): string
+            {
+                return 'test.bad_tag';
+            }
+
+            public function dependencies(): array
+            {
+                return [DatabaseModule::NAME];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $builder->singleton(
+                    'not.an.installer',
+                    static fn(): object => new stdClass(),
+                    [SchemaInstallerInterface::SERVICE_TAG],
+                );
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([new DatabaseModule(new InMemoryConnection()), $badTagModule]);
+        $kernel->boot();
+
+        try {
+            $kernel->container()->get(SchemaInstallRunner::class);
+            self::fail('Expected ContainerException wrapping DatabaseException for mis-tagged service.');
+        } catch (ContainerException $e) {
+            self::assertInstanceOf(DatabaseException::class, $e->getPrevious());
+            self::assertStringContainsString(SchemaInstallerInterface::SERVICE_TAG, $e->getPrevious()->getMessage());
+            self::assertStringContainsString(SchemaInstallerInterface::class, $e->getPrevious()->getMessage());
+            self::assertStringContainsString('stdClass', $e->getPrevious()->getMessage());
+        }
+    }
+
+    public function testSchemaInstallRunnerRejectsNonTaggedContainerWithDatabaseException(): void
+    {
+        $builder = new class implements ContainerBuilderInterface {
+            public mixed $capturedFactory = null;
+
+            public function singleton(string $id, callable|string $factory, array $tags = []): void
+            {
+                if ($id === SchemaInstallRunner::class) {
+                    $this->capturedFactory = $factory;
+                }
+            }
+
+            public function factory(string $id, callable|string $factory, array $tags = []): void {}
+
+            public function alias(string $alias, string $target): void {}
+
+            public function tag(string $id, string $tag, int $priority = 0): void {}
+        };
+
+        $module = new DatabaseModule(new InMemoryConnection());
+        $module->register($builder);
+
+        $capturedFactory = $builder->capturedFactory;
+        self::assertIsCallable($capturedFactory);
+
+        $plainContainer = new class implements ContainerInterface {
+            public function get(string $id): mixed
+            {
+                return null;
+            }
+
+            public function has(string $id): bool
+            {
+                return false;
+            }
+        };
+
+        try {
+            $capturedFactory($plainContainer);
+            self::fail('Expected DatabaseException when container does not implement TaggedContainerInterface.');
+        } catch (DatabaseException $e) {
+            self::assertStringContainsString('TaggedContainerInterface', $e->getMessage());
+            self::assertStringContainsString(SchemaInstallerInterface::SERVICE_TAG, $e->getMessage());
         }
     }
 }
