@@ -69,6 +69,26 @@ interface ConnectionInterface
      */
     public function transactional(callable $callback): mixed;
 
+    /**
+     * Register a callback to execute after the current outermost transaction commits,
+     * or immediately if no transaction is active.
+     *
+     * - When `inTransaction()` is `false`, `$callback` executes immediately.
+     * - When `inTransaction()` is `true`, `$callback` is queued and executed in FIFO
+     *   registration order after the outermost transaction successfully commits.
+     * - If the transaction rolls back, all queued callbacks in that scope are discarded
+     *   and never executed.
+     * - Callbacks registered from inside an `afterCommit` callback execute immediately
+     *   (since the transaction has already committed) unless that callback opens a
+     *   new transaction.
+     * - The callback queue is drained before invoking callbacks so an exception thrown
+     *   by a callback cannot cause already-committed callbacks to re-fire on later
+     *   transactions.
+     *
+     * @param callable(): void $callback
+     */
+    public function afterCommit(callable $callback): void;
+
     public function query(): QueryBuilderInterface;
 
     public function schema(): SchemaBuilderInterface;

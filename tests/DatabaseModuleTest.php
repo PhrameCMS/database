@@ -410,6 +410,12 @@ final class DatabaseModuleTest extends TestCase
             public function alias(string $alias, string $target): void {}
 
             public function tag(string $id, string $tag, int $priority = 0): void {}
+
+            /**
+             * @param class-string $class
+             * @param list<string> $tags
+             */
+            public function autowire(string $class, array $tags = [], bool $shared = true): void {}
         };
 
         $module = new DatabaseModule(new InMemoryConnection());

@@ -186,6 +186,11 @@ final class FakeMigrationConnection implements ConnectionInterface, SchemaBuilde
         return $callback($this);
     }
 
+    public function afterCommit(callable $callback): void
+    {
+        $callback();
+    }
+
     public function query(): QueryBuilderInterface
     {
         return new FakeMigrationQueryBuilder($this);

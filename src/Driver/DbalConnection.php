@@ -37,6 +37,9 @@ final class DbalConnection implements ConnectionInterface
         'mariadb' => 'pdo_mysql',
     ];
 
+    /** @var list<list<callable(): void>> */
+    private array $afterCommitScopes = [];
+
     private function __construct(
         private readonly Connection $connection,
     ) {}
@@ -162,6 +165,12 @@ final class DbalConnection implements ConnectionInterface
         } catch (DbalException $e) {
             throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
         }
+
+        $this->afterCommitScopes[] = [];
+        $nestingLevel = $this->connection->getTransactionNestingLevel();
+        for ($i = count($this->afterCommitScopes); $i < $nestingLevel; $i++) {
+            $this->afterCommitScopes[] = [];
+        }
     }
 
     /**
@@ -172,7 +181,23 @@ final class DbalConnection implements ConnectionInterface
         try {
             $this->connection->commit();
         } catch (DbalException $e) {
+            $this->trimScopesToNestingLevel();
+
             throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
+        }
+
+        $committed = array_pop($this->afterCommitScopes);
+        if ($committed !== null) {
+            $parentIndex = array_key_last($this->afterCommitScopes);
+            if ($parentIndex !== null) {
+                foreach ($committed as $callback) {
+                    $this->afterCommitScopes[$parentIndex][] = $callback;
+                }
+            } else {
+                foreach ($committed as $callback) {
+                    $callback();
+                }
+            }
         }
     }
 
@@ -184,8 +209,12 @@ final class DbalConnection implements ConnectionInterface
         try {
             $this->connection->rollBack();
         } catch (DbalException $e) {
+            $this->trimScopesToNestingLevel();
+
             throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
         }
+
+        array_pop($this->afterCommitScopes);
     }
 
     public function inTransaction(): bool
@@ -226,6 +255,28 @@ final class DbalConnection implements ConnectionInterface
             }
 
             throw $e;
+        }
+    }
+
+    /**
+     * @param callable(): void $callback
+     */
+    public function afterCommit(callable $callback): void
+    {
+        if (!$this->inTransaction()) {
+            $callback();
+        } else {
+            if ($this->afterCommitScopes === []) {
+                $scopeCount = max(1, $this->connection->getTransactionNestingLevel());
+                for ($i = 0; $i < $scopeCount; $i++) {
+                    $this->afterCommitScopes[] = [];
+                }
+            }
+
+            $topIndex = array_key_last($this->afterCommitScopes);
+            if ($topIndex !== null) {
+                $this->afterCommitScopes[$topIndex][] = $callback;
+            }
         }
     }
 
@@ -307,5 +358,13 @@ final class DbalConnection implements ConnectionInterface
                 get_debug_type($value),
             )),
         };
+    }
+
+    private function trimScopesToNestingLevel(): void
+    {
+        $excess = count($this->afterCommitScopes) - $this->connection->getTransactionNestingLevel();
+        for ($i = 0; $i < $excess; $i++) {
+            array_pop($this->afterCommitScopes);
+        }
     }
 }

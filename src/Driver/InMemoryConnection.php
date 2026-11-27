@@ -16,6 +16,9 @@ final class InMemoryConnection implements ConnectionInterface
 {
     private readonly InMemoryStore $store;
 
+    /** @var list<list<callable(): void>> */
+    private array $afterCommitScopes = [];
+
     public function __construct()
     {
         $this->store = new InMemoryStore();
@@ -59,6 +62,7 @@ final class InMemoryConnection implements ConnectionInterface
     public function beginTransaction(): void
     {
         $this->store->beginTransaction();
+        $this->afterCommitScopes[] = [];
     }
 
     /**
@@ -67,6 +71,20 @@ final class InMemoryConnection implements ConnectionInterface
     public function commit(): void
     {
         $this->store->commit();
+
+        $committed = array_pop($this->afterCommitScopes);
+        if ($committed !== null) {
+            $parentIndex = array_key_last($this->afterCommitScopes);
+            if ($parentIndex !== null) {
+                foreach ($committed as $callback) {
+                    $this->afterCommitScopes[$parentIndex][] = $callback;
+                }
+            } else {
+                foreach ($committed as $callback) {
+                    $callback();
+                }
+            }
+        }
     }
 
     /**
@@ -75,6 +93,7 @@ final class InMemoryConnection implements ConnectionInterface
     public function rollback(): void
     {
         $this->store->rollback();
+        array_pop($this->afterCommitScopes);
     }
 
     public function inTransaction(): bool
@@ -103,6 +122,21 @@ final class InMemoryConnection implements ConnectionInterface
             }
 
             throw $e;
+        }
+    }
+
+    /**
+     * @param callable(): void $callback
+     */
+    public function afterCommit(callable $callback): void
+    {
+        if (!$this->inTransaction()) {
+            $callback();
+        } else {
+            $topIndex = array_key_last($this->afterCommitScopes);
+            if ($topIndex !== null) {
+                $this->afterCommitScopes[$topIndex][] = $callback;
+            }
         }
     }
 

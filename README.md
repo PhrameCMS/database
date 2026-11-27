@@ -4,7 +4,7 @@ Database abstraction module for **PhrameCMS**, providing portable query building
 
 ## Responsibilities
 
-- **`ConnectionInterface`**: Unified abstraction for parameterized queries, transactions (`beginTransaction`, `commit`, `rollback`, `transactional()`), and driver metadata.
+- **`ConnectionInterface`**: Unified abstraction for parameterized queries, transactions (`beginTransaction`, `commit`, `rollback`, `transactional()`, `afterCommit()`), and driver metadata.
 - **Fluent `QueryBuilder`**: Safe, dialect-aware `SELECT`, `INSERT`, `UPDATE`, and `DELETE` builders using bound parameters exclusively (never string-interpolated user/agent values).
 - **Portable `SchemaBuilder`**: Declarative DDL for creating, altering, and dropping tables, columns, primary/unique keys, foreign keys, and indexes across database engines — enabling modules like `config`, `user`, and `entity` to manage tables portably.
 - **Pluggable Drivers**:

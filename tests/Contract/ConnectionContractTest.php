@@ -655,6 +655,359 @@ abstract class ConnectionContractTest extends TestCase
         $tracker->markRun('core', '0002_second');
     }
 
+    public function testAfterCommitExecutesImmediatelyOutsideTransactionAndDoesNotQueueIntoLaterTransactions(): void
+    {
+        $recorder = new class {
+            /** @var list<string> */
+            private array $events = [];
+
+            public function record(string $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            /** @return list<string> */
+            public function events(): array
+            {
+                return $this->events;
+            }
+        };
+
+        $this->connection->afterCommit(static function () use ($recorder): void {
+            $recorder->record('immediate');
+        });
+        $recorder->record('before-next-tx');
+
+        $this->connection->beginTransaction();
+        $this->connection->commit();
+        $recorder->record('after-next-tx');
+
+        self::assertSame(['immediate', 'before-next-tx', 'after-next-tx'], $recorder->events());
+    }
+
+    public function testAfterCommitDefersExecutionInFifoOrderAndDiscardsOnRollback(): void
+    {
+        $this->connection->schema()->createTable('events', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->column('name', ColumnType::String, length: 64);
+            $table->primaryKey('id');
+        });
+
+        $recorder = new class {
+            /** @var list<string> */
+            private array $events = [];
+
+            public ?bool $inTxDuringCallback = null;
+
+            public ?int $committedCountSeenInCallback = null;
+
+            public function record(string $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            /** @return list<string> */
+            public function events(): array
+            {
+                return $this->events;
+            }
+        };
+
+        $this->connection->beginTransaction();
+        $this->connection->query()->table('events')->insert(['name' => 'created']);
+
+        $this->connection->afterCommit(function () use ($recorder): void {
+            $recorder->inTxDuringCallback = $this->connection->inTransaction();
+            $recorder->committedCountSeenInCallback = $this->connection->query()->table('events')->count();
+            $recorder->record('first');
+        });
+        $this->connection->afterCommit(static function () use ($recorder): void {
+            $recorder->record('second');
+        });
+        $recorder->record('before-commit');
+
+        $this->connection->commit();
+
+        self::assertSame(['before-commit', 'first', 'second'], $recorder->events());
+        self::assertFalse($recorder->inTxDuringCallback);
+        self::assertSame(1, $recorder->committedCountSeenInCallback);
+
+        // Rollback discards all queued callbacks and subsequent commit does not fire them
+        $rolledBackRecorder = new class {
+            /** @var list<string> */
+            private array $events = [];
+
+            public function record(string $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            /** @return list<string> */
+            public function events(): array
+            {
+                return $this->events;
+            }
+        };
+
+        $this->connection->beginTransaction();
+        $this->connection->query()->table('events')->insert(['name' => 'rolled_back']);
+        $this->connection->afterCommit(static function () use ($rolledBackRecorder): void {
+            $rolledBackRecorder->record('rolled-back-1');
+        });
+        $this->connection->afterCommit(static function () use ($rolledBackRecorder): void {
+            $rolledBackRecorder->record('rolled-back-2');
+        });
+        $this->connection->rollback();
+        $rolledBackRecorder->record('after-rollback');
+
+        $this->connection->beginTransaction();
+        $this->connection->commit();
+        $rolledBackRecorder->record('after-next-commit');
+
+        self::assertSame(['after-rollback', 'after-next-commit'], $rolledBackRecorder->events());
+        self::assertSame(1, $this->connection->query()->table('events')->count());
+    }
+
+    public function testAfterCommitNestedTransactionalAndSavepointSemantics(): void
+    {
+        $recorder = new class {
+            /** @var list<string> */
+            private array $events = [];
+
+            public function record(string $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            /** @return list<string> */
+            public function events(): array
+            {
+                return $this->events;
+            }
+        };
+
+        // 1. Both outer and inner succeed: all wait for outermost commit in FIFO order
+        $this->connection->transactional(static function (ConnectionInterface $outer) use ($recorder): void {
+            $outer->afterCommit(static function () use ($recorder): void {
+                $recorder->record('outer-before');
+            });
+
+            $outer->transactional(static function (ConnectionInterface $inner) use ($recorder): void {
+                $inner->afterCommit(static function () use ($recorder): void {
+                    $recorder->record('inner');
+                });
+            });
+
+            $recorder->record('after-inner-commit');
+
+            $outer->afterCommit(static function () use ($recorder): void {
+                $recorder->record('outer-after');
+            });
+        });
+
+        self::assertSame(['after-inner-commit', 'outer-before', 'inner', 'outer-after'], $recorder->events());
+
+        // 2. Inner succeeds, outer rolls back: both outer and inner callbacks are discarded
+        $outerRollbackRecorder = new class {
+            /** @var list<string> */
+            private array $events = [];
+
+            public function record(string $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            /** @return list<string> */
+            public function events(): array
+            {
+                return $this->events;
+            }
+        };
+        $caughtOuter = null;
+
+        try {
+            $this->connection->transactional(static function (ConnectionInterface $outer) use ($outerRollbackRecorder): void {
+                $outer->afterCommit(static function () use ($outerRollbackRecorder): void {
+                    $outerRollbackRecorder->record('outer');
+                });
+
+                $outer->transactional(static function (ConnectionInterface $inner) use ($outerRollbackRecorder): void {
+                    $inner->afterCommit(static function () use ($outerRollbackRecorder): void {
+                        $outerRollbackRecorder->record('inner');
+                    });
+                });
+
+                throw new RuntimeException('outer failure');
+            });
+        } catch (RuntimeException $e) {
+            $caughtOuter = $e;
+        }
+
+        self::assertInstanceOf(RuntimeException::class, $caughtOuter);
+        self::assertSame('outer failure', $caughtOuter->getMessage());
+        self::assertSame([], $outerRollbackRecorder->events());
+
+        // 3. Inner throws and is caught by outer (savepoint rollback), outer commits:
+        //    inner callbacks discarded, outer callbacks execute in FIFO order
+        $savepointRecorder = new class {
+            /** @var list<string> */
+            private array $events = [];
+
+            public function record(string $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            /** @return list<string> */
+            public function events(): array
+            {
+                return $this->events;
+            }
+        };
+
+        $this->connection->transactional(static function (ConnectionInterface $outer) use ($savepointRecorder): void {
+            $outer->afterCommit(static function () use ($savepointRecorder): void {
+                $savepointRecorder->record('outer-before');
+            });
+
+            try {
+                $outer->transactional(static function (ConnectionInterface $inner) use ($savepointRecorder): void {
+                    $inner->afterCommit(static function () use ($savepointRecorder): void {
+                        $savepointRecorder->record('inner-rolled-back');
+                    });
+
+                    throw new RuntimeException('inner failure');
+                });
+            } catch (RuntimeException) {
+                // Handled by outer transaction
+            }
+
+            $outer->afterCommit(static function () use ($savepointRecorder): void {
+                $savepointRecorder->record('outer-after');
+            });
+        });
+
+        self::assertSame(['outer-before', 'outer-after'], $savepointRecorder->events());
+    }
+
+    public function testAfterCommitReentrancyAndExceptionSafety(): void
+    {
+        $this->connection->schema()->createTable('audit_log', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->column('event', ColumnType::String, length: 64);
+            $table->primaryKey('id');
+        });
+
+        // 1. Re-entrancy: registering inside afterCommit executes immediately, or defers if a new transaction is opened
+        $reentrantRecorder = new class {
+            /** @var list<string> */
+            private array $events = [];
+
+            public function record(string $event): void
+            {
+                $this->events[] = $event;
+            }
+
+            /** @return list<string> */
+            public function events(): array
+            {
+                return $this->events;
+            }
+        };
+
+        $this->connection->transactional(static function (ConnectionInterface $conn) use ($reentrantRecorder): void {
+            $conn->afterCommit(static function () use ($conn, $reentrantRecorder): void {
+                $reentrantRecorder->record('cb1');
+
+                $conn->afterCommit(static function () use ($reentrantRecorder): void {
+                    $reentrantRecorder->record('cb2-immediate');
+                });
+
+                $conn->transactional(static function (ConnectionInterface $nested) use ($reentrantRecorder): void {
+                    $nested->afterCommit(static function () use ($reentrantRecorder): void {
+                        $reentrantRecorder->record('cb3-new-tx');
+                    });
+                    $reentrantRecorder->record('during-new-tx');
+                });
+
+                try {
+                    $conn->transactional(static function (ConnectionInterface $nested) use ($reentrantRecorder): void {
+                        $nested->afterCommit(static function () use ($reentrantRecorder): void {
+                            $reentrantRecorder->record('cb4-rolled-back');
+                        });
+
+                        throw new RuntimeException('abort nested reentrant tx');
+                    });
+                } catch (RuntimeException) {
+                    // Expected rollback of inner re-entrant transaction
+                }
+            });
+        });
+
+        self::assertSame(['cb1', 'cb2-immediate', 'during-new-tx', 'cb3-new-tx'], $reentrantRecorder->events());
+
+        // 2. Exception safety: queue is drained before invoking callbacks
+        $exceptionRecorder = new class {
+            private int $firstCalls = 0;
+
+            private int $secondCalls = 0;
+
+            public function hitFirst(): void
+            {
+                $this->firstCalls++;
+            }
+
+            public function hitSecond(): void
+            {
+                $this->secondCalls++;
+            }
+
+            public function firstCalls(): int
+            {
+                return $this->firstCalls;
+            }
+
+            public function secondCalls(): int
+            {
+                return $this->secondCalls;
+            }
+        };
+        $caught = null;
+
+        try {
+            $this->connection->transactional(static function (ConnectionInterface $conn) use ($exceptionRecorder): void {
+                $conn->query()->table('audit_log')->insert(['event' => 'persisted']);
+
+                $conn->afterCommit(static function () use ($exceptionRecorder): void {
+                    $exceptionRecorder->hitFirst();
+
+                    throw new RuntimeException('callback exploded');
+                });
+                $conn->afterCommit(static function () use ($exceptionRecorder): void {
+                    $exceptionRecorder->hitSecond();
+                });
+            });
+        } catch (RuntimeException $e) {
+            $caught = $e;
+        }
+
+        self::assertInstanceOf(RuntimeException::class, $caught);
+        self::assertSame('callback exploded', $caught->getMessage());
+        self::assertSame(1, $exceptionRecorder->firstCalls());
+        self::assertSame(0, $exceptionRecorder->secondCalls());
+        self::assertFalse($this->connection->inTransaction());
+        self::assertSame(1, $this->connection->query()->table('audit_log')->count());
+
+        // Subsequent unrelated transaction must NOT re-fire stale callbacks
+        $this->connection->transactional(static function (ConnectionInterface $conn): void {
+            $conn->query()->table('audit_log')->insert(['event' => 'second']);
+        });
+
+        self::assertSame(1, $exceptionRecorder->firstCalls());
+        self::assertSame(0, $exceptionRecorder->secondCalls());
+        self::assertSame(2, $this->connection->query()->table('audit_log')->count());
+    }
+
     private function createArticlesTable(): void
     {
         $this->connection->schema()->createTable('articles', static function (TableBlueprint $table): void {

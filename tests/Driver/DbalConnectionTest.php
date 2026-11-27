@@ -13,6 +13,7 @@ use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\DBAL\Query;
+use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Driver\DbalConnection;
 use PhrameCms\Database\Driver\DbalQueryBuilder;
 use PhrameCms\Database\Driver\DbalSchemaBuilder;
@@ -354,6 +355,338 @@ final class DbalConnectionTest extends TestCase
         self::assertSame($boom, $caught);
     }
 
+    public function testAfterCommitExecutesImmediatelyOutsideTransactionAndDoesNotQueue(): void
+    {
+        $dbal = $this->createMock(Connection::class);
+        $dbal->expects(self::once())->method('isTransactionActive')->willReturn(false);
+        $dbal->expects(self::once())->method('beginTransaction');
+        $dbal->expects(self::once())->method('commit');
+
+        $conn = DbalConnection::fromDbal($dbal);
+        $state = new FakeDbalTransactionState();
+
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('immediate');
+        });
+        $state->record('before-next-tx');
+
+        $conn->beginTransaction();
+        $conn->commit();
+        $state->record('after-next-tx');
+
+        self::assertSame(['immediate', 'before-next-tx', 'after-next-tx'], $state->events());
+    }
+
+    public function testAfterCommitDefersFifoUntilCommitAndDiscardsOnRollback(): void
+    {
+        [$dbal, $state] = $this->createStatefulDbalStub();
+        $conn = DbalConnection::fromDbal($dbal);
+
+        // Begin + two afterCommit callbacks + commit -> runs after dbal:commit in FIFO order
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('cb:1');
+        });
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('cb:2');
+        });
+        $conn->commit();
+
+        self::assertSame(['dbal:begin:1', 'dbal:commit:1', 'cb:1', 'cb:2'], $state->events());
+
+        // Begin + afterCommit + rollback -> discarded
+        $state->clearEvents();
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('cb:rolled-back');
+        });
+        $conn->rollback();
+
+        $conn->beginTransaction();
+        $conn->commit();
+
+        self::assertSame(['dbal:begin:1', 'dbal:rollback:1', 'dbal:begin:1', 'dbal:commit:1'], $state->events());
+    }
+
+    public function testAfterCommitHandlesNestedTransactionsAndSavepoints(): void
+    {
+        [$dbal, $state] = $this->createStatefulDbalStub();
+        $conn = DbalConnection::fromDbal($dbal);
+
+        // 1. Outer + inner commit -> all run at outer commit in FIFO order
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('outer-before');
+        });
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('inner');
+        });
+        $conn->commit();
+        self::assertSame(['dbal:begin:1', 'dbal:begin:2', 'dbal:commit:2'], $state->events());
+
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('outer-after');
+        });
+        $conn->commit();
+        self::assertSame(
+            ['dbal:begin:1', 'dbal:begin:2', 'dbal:commit:2', 'dbal:commit:1', 'outer-before', 'inner', 'outer-after'],
+            $state->events(),
+        );
+
+        // 2. Inner commit + outer rollback -> all discarded
+        $state->clearEvents();
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('outer');
+        });
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('inner');
+        });
+        $conn->commit();
+        $conn->rollback();
+        self::assertSame(['dbal:begin:1', 'dbal:begin:2', 'dbal:commit:2', 'dbal:rollback:1'], $state->events());
+
+        // 3. Inner rollback + outer commit -> inner discarded, outer runs FIFO
+        $state->clearEvents();
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('outer-before');
+        });
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('inner-discarded');
+        });
+        $conn->rollback();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('outer-after');
+        });
+        $conn->commit();
+        self::assertSame(
+            ['dbal:begin:1', 'dbal:begin:2', 'dbal:rollback:2', 'dbal:commit:1', 'outer-before', 'outer-after'],
+            $state->events(),
+        );
+    }
+
+    public function testAfterCommitSyncsPreExistingDbalTransactionsIncludingNestedSavepoints(): void
+    {
+        // Case A: Pre-existing level-1 transaction on minimal stub (getTransactionNestingLevel defaults to 0 -> max(1, 0) = 1)
+        $minimalDbal = self::createStub(Connection::class);
+        $minimalDbal->method('isTransactionActive')->willReturn(true);
+        $minimalConn = DbalConnection::fromDbal($minimalDbal);
+
+        $calls = 0;
+        $minimalConn->afterCommit(static function () use (&$calls): void {
+            $calls++;
+        });
+        self::assertSame(0, $calls);
+        $minimalConn->commit();
+        self::assertSame(1, $calls);
+
+        // Case B: Pre-existing level-2 nested transaction before first afterCommit()
+        [$nestedDbal, $nestedState] = $this->createStatefulDbalStub(2);
+        $nestedConn = DbalConnection::fromDbal($nestedDbal);
+        $nestedConn->afterCommit(static function () use ($nestedState): void {
+            $nestedState->record('from-savepoint');
+        });
+
+        // Inner savepoint commit must NOT fire yet
+        $nestedConn->commit();
+        self::assertSame(['dbal:commit:2'], $nestedState->events());
+
+        // Outermost commit fires promoted callback
+        $nestedConn->commit();
+        self::assertSame(['dbal:commit:2', 'dbal:commit:1', 'from-savepoint'], $nestedState->events());
+
+        // Case C: Pre-existing level-1 transaction followed by beginTransaction() on wrapper
+        [$dbal2, $state2] = $this->createStatefulDbalStub(1);
+        $conn2 = DbalConnection::fromDbal($dbal2);
+        $conn2->beginTransaction();
+        $conn2->afterCommit(static function () use ($state2): void {
+            $state2->record('nested-after-preexisting');
+        });
+        $conn2->commit();
+        self::assertSame(['dbal:begin:2', 'dbal:commit:2'], $state2->events());
+        $conn2->commit();
+        self::assertSame(['dbal:begin:2', 'dbal:commit:2', 'dbal:commit:1', 'nested-after-preexisting'], $state2->events());
+    }
+
+    public function testAfterCommitTrimsScopesWhenCommitOrRollbackThrowsDbalException(): void
+    {
+        // 1. Commit failure dropping nesting level 1 -> 0 discards callback
+        [$dbal, $state] = $this->createStatefulDbalStub();
+        $state->failCommitTimes = 1;
+
+        $conn = DbalConnection::fromDbal($dbal);
+        $conn->beginTransaction();
+        $conn->afterCommit(static function () use ($state): void {
+            $state->record('never-runs');
+        });
+
+        try {
+            $conn->commit();
+            self::fail('Expected TransactionException.');
+        } catch (TransactionException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $conn->beginTransaction();
+        $conn->commit();
+        self::assertSame(['dbal:begin:1', 'dbal:commit:1', 'dbal:begin:1', 'dbal:commit:1'], $state->events());
+
+        // 2. Nested commit failure dropping level 2 -> 1 discards only inner scope, preserves outer scope
+        [$dbal2, $state2] = $this->createStatefulDbalStub();
+        $state2->failCommitTimes = 1;
+
+        $conn2 = DbalConnection::fromDbal($dbal2);
+        $conn2->beginTransaction();
+        $conn2->afterCommit(static function () use ($state2): void {
+            $state2->record('outer-preserved');
+        });
+        $conn2->beginTransaction();
+        $conn2->afterCommit(static function () use ($state2): void {
+            $state2->record('inner-failed');
+        });
+
+        try {
+            $conn2->commit();
+            self::fail('Expected TransactionException.');
+        } catch (TransactionException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $conn2->commit();
+        self::assertSame(
+            ['dbal:begin:1', 'dbal:begin:2', 'dbal:commit:2', 'dbal:commit:1', 'outer-preserved'],
+            $state2->events(),
+        );
+
+        // 3. Commit failure keeping nesting level 1 (rollback-only) preserves scope until rollback() discards it
+        [$dbal3, $state3] = $this->createStatefulDbalStub();
+        $state3->failCommitTimes = 1;
+        $state3->commitFailLeavesNestingIntact = true;
+
+        $conn3 = DbalConnection::fromDbal($dbal3);
+        $conn3->beginTransaction();
+        $conn3->afterCommit(static function () use ($state3): void {
+            $state3->record('rollback-only-discarded');
+        });
+
+        try {
+            $conn3->commit();
+            self::fail('Expected TransactionException.');
+        } catch (TransactionException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $conn3->rollback();
+        self::assertSame(['dbal:begin:1', 'dbal:commit:1', 'dbal:rollback:1'], $state3->events());
+
+        // 4. Rollback failure dropping nesting level 1 -> 0 discards scope
+        [$dbal4, $state4] = $this->createStatefulDbalStub();
+        $state4->failRollbackTimes = 1;
+
+        $conn4 = DbalConnection::fromDbal($dbal4);
+        $conn4->beginTransaction();
+        $conn4->afterCommit(static function () use ($state4): void {
+            $state4->record('rollback-failed-discarded');
+        });
+
+        try {
+            $conn4->rollback();
+            self::fail('Expected TransactionException.');
+        } catch (TransactionException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $conn4->beginTransaction();
+        $conn4->commit();
+        self::assertSame(['dbal:begin:1', 'dbal:rollback:1', 'dbal:begin:1', 'dbal:commit:1'], $state4->events());
+    }
+
+    public function testAfterCommitReentrancyAndExceptionSafetyDrainsQueue(): void
+    {
+        [$dbal, $state] = $this->createStatefulDbalStub();
+        $conn = DbalConnection::fromDbal($dbal);
+
+        // Throwing callback drains queue and does not trigger rollback
+        $caught = null;
+
+        try {
+            $conn->transactional(static function (ConnectionInterface $c) use ($state): void {
+                $c->afterCommit(static function () use ($state): void {
+                    $state->record('cb:throws');
+
+                    throw new RuntimeException('post-commit error');
+                });
+                $c->afterCommit(static function () use ($state): void {
+                    $state->record('cb:skipped');
+                });
+            });
+        } catch (RuntimeException $e) {
+            $caught = $e;
+        }
+
+        self::assertInstanceOf(RuntimeException::class, $caught);
+        self::assertSame('post-commit error', $caught->getMessage());
+        self::assertSame(['dbal:begin:1', 'dbal:commit:1', 'cb:throws'], $state->events());
+        self::assertSame(0, $state->rollbackCalls);
+
+        // Subsequent transaction does not re-fire stale callbacks; re-entrant afterCommit runs immediately
+        $state->clearEvents();
+        $conn->transactional(static function (ConnectionInterface $c) use ($state): void {
+            $c->afterCommit(static function () use ($c, $state): void {
+                $state->record('outer');
+                $c->afterCommit(static function () use ($state): void {
+                    $state->record('immediate');
+                });
+            });
+        });
+
+        self::assertSame(['dbal:begin:1', 'dbal:commit:1', 'outer', 'immediate'], $state->events());
+    }
+
+    /**
+     * @return array{Connection, FakeDbalTransactionState}
+     */
+    private function createStatefulDbalStub(int $initialNesting = 0): array
+    {
+        $state = new FakeDbalTransactionState($initialNesting);
+
+        $dbal = self::createStub(Connection::class);
+        $dbal->method('isTransactionActive')->willReturnCallback(static fn(): bool => $state->nesting > 0);
+        $dbal->method('getTransactionNestingLevel')->willReturnCallback(static fn(): int => $state->nesting);
+        $dbal->method('beginTransaction')->willReturnCallback(static function () use ($state): void {
+            $state->nesting++;
+            $state->record('dbal:begin:' . $state->nesting);
+        });
+        $dbal->method('commit')->willReturnCallback(static function () use ($state): void {
+            $state->record('dbal:commit:' . $state->nesting);
+            if ($state->failCommitTimes > 0) {
+                $state->failCommitTimes--;
+                if (!$state->commitFailLeavesNestingIntact) {
+                    $state->nesting--;
+                }
+
+                throw self::createDbalDriverException('commit failed');
+            }
+            $state->nesting--;
+        });
+        $dbal->method('rollBack')->willReturnCallback(static function () use ($state): void {
+            $state->rollbackCalls++;
+            $state->record('dbal:rollback:' . $state->nesting);
+            $state->nesting--;
+            if ($state->failRollbackTimes > 0) {
+                $state->failRollbackTimes--;
+
+                throw self::createDbalDriverException('rollback failed');
+            }
+        });
+
+        return [$dbal, $state];
+    }
+
     public function testTransactionalTranslatesLeakedDbalExceptions(): void
     {
         $dbal = self::createStub(Connection::class);
@@ -408,5 +741,39 @@ final class DbalConnectionTest extends TestCase
         $driverException = new class ($message) extends AbstractException {};
 
         return new DbalUniqueConstraintViolationException($driverException, new Query('INSERT', [], []));
+    }
+}
+
+final class FakeDbalTransactionState
+{
+    public int $failCommitTimes = 0;
+
+    public bool $commitFailLeavesNestingIntact = false;
+
+    public int $failRollbackTimes = 0;
+
+    public int $rollbackCalls = 0;
+
+    /** @var list<string> */
+    private array $events = [];
+
+    public function __construct(
+        public int $nesting = 0,
+    ) {}
+
+    public function record(string $event): void
+    {
+        $this->events[] = $event;
+    }
+
+    public function clearEvents(): void
+    {
+        $this->events = [];
+    }
+
+    /** @return list<string> */
+    public function events(): array
+    {
+        return $this->events;
     }
 }

@@ -46,6 +46,7 @@ final class ContractsTest extends TestCase
             'rollback',
             'inTransaction',
             'transactional',
+            'afterCommit',
             'query',
             'schema',
         ];
