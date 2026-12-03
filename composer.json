@@ -6,7 +6,7 @@
     "repositories": [
         {
             "type": "vcs",
-            "url": "https://git.itsup.dk/PhrameCMS/core.git"
+            "url": "https://github.com/PhrameCMS/core.git"
         }
     ],
     "require": {

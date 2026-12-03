@@ -1,6 +1,6 @@
 # AGENTS.md — `phramecms/database`
 
-> Shared ecosystem rules: [`PhrameCMS/cms/docs/agentic-workflow.md`](https://git.itsup.dk/PhrameCMS/cms/src/branch/main/docs/agentic-workflow.md)
+> Shared ecosystem rules: [`PhrameCMS/cms/docs/agentic-workflow.md`](https://github.com/PhrameCMS/cms/blob/main/docs/agentic-workflow.md)
 
 ## Module Purpose
 `phramecms/database` provides portable database abstraction for PhrameCMS:
@@ -20,9 +20,9 @@
 - No configuration sync/diffing (`phramecms/config`)
 - Never expose raw SQL execution as an AI-callable Operation
 
-## Dependencies (Early `0.x` Forgejo VCS)
+## Dependencies (Early `0.x` GitHub VCS)
 - `doctrine/dbal` (`^4.2`) — internal SQL driver dependency only (never exposed outside `PhrameCms\Database\Driver\Dbal*` and internal builders)
-- `phramecms/core` via `https://git.itsup.dk/PhrameCMS/core.git`
+- `phramecms/core` via `https://github.com/PhrameCMS/core.git`
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
@@ -30,7 +30,7 @@
 - All unit tests MUST pass using the pure-PHP in-memory driver (zero external DB service required in CI); DBAL/PDO SQL driver tests may run conditionally when extensions are loaded.
 
 ## Workflow & Verification
-1. Pick issues with `status/ready` + zero open Forgejo dependencies.
+1. Pick issues with `status/ready` + zero open GitHub issue blockers.
 2. Flip to `status/in-progress`, branch `feat/issue-<id>-<slug>`, implement + tests.
 3. Run `composer check` (lint + PHPStan + CS check + PHPUnit).
 4. Open PR with `Closes #<id>`, flip issue to `status/in-review`. Human merge by default unless `agent/auto-merge` is set and CI is green.

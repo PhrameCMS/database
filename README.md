@@ -22,8 +22,8 @@ Database abstraction module for **PhrameCMS**, providing portable query building
 
 ## Explicitly Out of Scope
 
-- ORM / ActiveRecord / CMS entity modeling (see [`phramecms/entity`](https://git.itsup.dk/PhrameCMS/entity)); `doctrine/orm` is **never** used in PhrameCMS
-- Configuration sync or diffing (see [`phramecms/config`](https://git.itsup.dk/PhrameCMS/config))
+- ORM / ActiveRecord / CMS entity modeling (see [`phramecms/entity`](https://github.com/PhrameCMS/entity)); `doctrine/orm` is **never** used in PhrameCMS
+- Configuration sync or diffing (see [`phramecms/config`](https://github.com/PhrameCMS/config))
 - Exposing raw SQL execution to AI agents (agents interact only through typed Operations in higher-level modules)
 
 ## Dependencies
@@ -34,4 +34,4 @@ Database abstraction module for **PhrameCMS**, providing portable query building
 
 ## Ecosystem
 
-Part of the [PhrameCMS](https://git.itsup.dk/org/PhrameCMS) multi-repo suite. See [`PhrameCMS/cms`](https://git.itsup.dk/PhrameCMS/cms) for the starter distribution and architecture docs.
+Part of the [PhrameCMS](https://github.com/PhrameCMS) multi-repo suite. See [`PhrameCMS/cms`](https://github.com/PhrameCMS/cms) for the starter distribution and architecture docs.
