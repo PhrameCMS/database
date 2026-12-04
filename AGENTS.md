@@ -20,9 +20,9 @@
 - No configuration sync/diffing (`phramecms/config`)
 - Never expose raw SQL execution as an AI-callable Operation
 
-## Dependencies (Early `0.x` GitHub VCS)
+## Dependencies
 - `doctrine/dbal` (`^4.2`) — internal SQL driver dependency only (never exposed outside `PhrameCms\Database\Driver\Dbal*` and internal builders)
-- `phramecms/core` via `https://github.com/PhrameCMS/core.git`
+- `phramecms/core` (`^0.1` via Packagist)
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
