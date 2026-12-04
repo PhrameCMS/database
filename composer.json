@@ -3,16 +3,10 @@
     "description": "Portable database abstraction for PhrameCMS — connection interface, fluent query builder, schema builder, and pluggable drivers.",
     "type": "library",
     "license": "MIT",
-    "repositories": [
-        {
-            "type": "vcs",
-            "url": "https://github.com/PhrameCMS/core.git"
-        }
-    ],
     "require": {
         "php": "^8.5",
         "doctrine/dbal": "^4.2",
-        "phramecms/core": "dev-main"
+        "phramecms/core": "^0.1"
     },
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.95",
@@ -29,6 +23,11 @@
     "autoload-dev": {
         "psr-4": {
             "PhrameCms\\Database\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "branch-alias": {
+            "dev-main": "0.1.x-dev"
         }
     },
     "config": {
