@@ -14,11 +14,19 @@
          displayDetailsOnTestsThatTriggerWarnings="true"
          displayDetailsOnTestsThatTriggerDeprecations="true"
          displayDetailsOnTestsThatTriggerNotices="true"
+         defaultTestSuite="unit"
          colors="true">
     <testsuites>
         <testsuite name="unit">
             <directory>tests</directory>
             <exclude>tests/Contract/ConnectionContractTest.php</exclude>
+            <exclude>tests/Driver/DbalDriverIntegrationTestCase.php</exclude>
+            <exclude>tests/Driver/DbalExternalConnectionContractTest.php</exclude>
+            <exclude>tests/Driver/DbalExternalIntegrationTest.php</exclude>
+        </testsuite>
+        <testsuite name="external-db">
+            <file>tests/Driver/DbalExternalConnectionContractTest.php</file>
+            <file>tests/Driver/DbalExternalIntegrationTest.php</file>
         </testsuite>
     </testsuites>
 
