@@ -131,11 +131,12 @@ abstract class DbalDriverIntegrationTestCase extends TestCase
             $table->primaryKey('id');
         });
 
+        $longBody = str_repeat('Long text body. ', 20);
         $jsonPayload = '{"tags":["cms","sql"],"version":2}';
 
         $this->connection->query()->table('typed_items')->insert([
             'code' => 'item-a',
-            'body' => str_repeat('Long text body. ', 20),
+            'body' => $longBody,
             'count_val' => 42,
             'big_val' => 9007199254740991,
             'ratio' => 3.25,
@@ -165,6 +166,7 @@ abstract class DbalDriverIntegrationTestCase extends TestCase
         self::assertCount(1, $enabledRows);
         $row = $enabledRows[0];
         self::assertSame('item-a', $row['code']);
+        self::assertSame($longBody, $row['body']);
         self::assertTrue(is_int($row['count_val']) || is_numeric($row['count_val']));
         self::assertSame(42, (int) $row['count_val']);
         self::assertTrue(is_int($row['big_val']) || is_numeric($row['big_val']));

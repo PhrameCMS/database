@@ -19,10 +19,12 @@ final class DbalExternalIntegrationTest extends DbalDriverIntegrationTestCase
             self::markTestSkipped(sprintf('%s is not set.', ExternalDsnTestSupport::ENV_VAR));
         }
 
-        $this->dsn = $dsn;
-        $this->driverName = ExternalDsnTestSupport::expectedDriverName($dsn);
-        ExternalDsnTestSupport::assertRequiredExtensionLoaded($this->driverName);
+        $driverName = ExternalDsnTestSupport::expectedDriverName($dsn);
+        ExternalDsnTestSupport::assertRequiredExtensionLoaded($driverName);
         ExternalDsnTestSupport::resetDatabase($dsn);
+
+        $this->dsn = $dsn;
+        $this->driverName = $driverName;
 
         parent::setUp();
     }
