@@ -7,6 +7,7 @@ namespace PhrameCms\Database\Driver;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\QueryBuilderInterface;
 use PhrameCms\Database\Exception\QueryException;
@@ -409,12 +410,19 @@ final class DbalQueryBuilder implements QueryBuilderInterface
         }
 
         if ($this->orderBy !== []) {
+            $isPostgres = $platform instanceof PostgreSQLPlatform;
             $orderParts = [];
             foreach ($this->orderBy as $clause) {
+                $nullsClause = '';
+                if ($isPostgres) {
+                    $nullsClause = $clause['direction'] === 'ASC' ? ' NULLS FIRST' : ' NULLS LAST';
+                }
+
                 $orderParts[] = sprintf(
-                    '%s %s',
+                    '%s %s%s',
                     $platform->quoteSingleIdentifier($clause['column']),
                     $clause['direction'],
+                    $nullsClause,
                 );
             }
 
@@ -468,6 +476,13 @@ final class DbalQueryBuilder implements QueryBuilderInterface
                 foreach ($items as $item) {
                     $params[] = $item;
                 }
+
+                continue;
+            }
+
+            if ($operator === 'LIKE' && $platform instanceof PostgreSQLPlatform) {
+                $fragments[] = sprintf('%sCAST(%s AS TEXT) ILIKE ?', $prefix, $quotedColumn);
+                $params[] = $condition['value'];
 
                 continue;
             }

@@ -64,17 +64,22 @@ final class DbalQueryBuilderTest extends TestCase
                 sprintf('SELECT %1$sid%1$s, %1$stitle%1$s FROM %1$sarticles%1$s', $quote),
                 $capturedSql,
             );
+            $expectedLike = $platform instanceof PostgreSQLPlatform
+                ? 'CAST("title" AS TEXT) ILIKE ?'
+                : sprintf('%1$stitle%1$s LIKE ?', $quote);
+            $expectedOrderBy = $platform instanceof PostgreSQLPlatform
+                ? 'ORDER BY "views" DESC NULLS LAST, "id" ASC NULLS FIRST'
+                : sprintf('ORDER BY %1$sviews%1$s DESC, %1$sid%1$s ASC', $quote);
+
             self::assertStringContainsString(
                 sprintf(
-                    'WHERE %1$sstatus%1$s = ? AND %1$sviews%1$s >= ? AND %1$scategory_id%1$s IN (?, ?, ?) AND %1$stitle%1$s LIKE ? AND %1$sdeleted_at%1$s IS NULL OR %1$sfeatured_at%1$s IS NOT NULL',
+                    'WHERE %1$sstatus%1$s = ? AND %1$sviews%1$s >= ? AND %1$scategory_id%1$s IN (?, ?, ?) AND %2$s AND %1$sdeleted_at%1$s IS NULL OR %1$sfeatured_at%1$s IS NOT NULL',
                     $quote,
+                    $expectedLike,
                 ),
                 $capturedSql,
             );
-            self::assertStringContainsString(
-                sprintf('ORDER BY %1$sviews%1$s DESC, %1$sid%1$s ASC', $quote),
-                $capturedSql,
-            );
+            self::assertStringContainsString($expectedOrderBy, $capturedSql);
             self::assertStringContainsString('LIMIT 15 OFFSET 5', $capturedSql);
             self::assertSame(['published', 10, 1, 2, 3, '%phrame%'], $capturedParams);
         }

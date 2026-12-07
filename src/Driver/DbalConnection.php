@@ -4,7 +4,12 @@ declare(strict_types=1);
 
 namespace PhrameCms\Database\Driver;
 
+use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Driver;
+use Doctrine\DBAL\Driver\Connection as DriverConnection;
+use Doctrine\DBAL\Driver\Middleware;
+use Doctrine\DBAL\Driver\Middleware\AbstractDriverMiddleware;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException as DbalUniqueConstraintViolationException;
@@ -66,7 +71,14 @@ final class DbalConnection implements ConnectionInterface
                 $params['driverOptions'] = $driverOptions;
             }
 
-            return new self(DriverManager::getConnection($params));
+            $configuration = null;
+            $driver = $params['driver'] ?? null;
+            if ($driver === 'pdo_sqlite') {
+                $configuration = new Configuration();
+                $configuration->setMiddlewares([self::sqliteForeignKeysMiddleware()]);
+            }
+
+            return new self(DriverManager::getConnection($params, $configuration));
         } catch (DbalException $e) {
             throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
         }
@@ -366,5 +378,26 @@ final class DbalConnection implements ConnectionInterface
         for ($i = 0; $i < $excess; $i++) {
             array_pop($this->afterCommitScopes);
         }
+    }
+
+    private static function sqliteForeignKeysMiddleware(): Middleware
+    {
+        return new class implements Middleware {
+            public function wrap(Driver $driver): Driver
+            {
+                return new class ($driver) extends AbstractDriverMiddleware {
+                    /**
+                     * {@inheritDoc}
+                     */
+                    public function connect(#[SensitiveParameter] array $params): DriverConnection
+                    {
+                        $connection = parent::connect($params);
+                        $connection->exec('PRAGMA foreign_keys = ON');
+
+                        return $connection;
+                    }
+                };
+            }
+        };
     }
 }
