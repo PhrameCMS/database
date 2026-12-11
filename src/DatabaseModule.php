@@ -17,6 +17,7 @@ use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Database\Migration\MigrationTracker;
 use PhrameCms\Database\Schema\IdentifierValidator;
 use PhrameCms\Database\Schema\SchemaInstallRunner;
+use Psr\Clock\ClockInterface;
 use Psr\Container\ContainerInterface;
 use SensitiveParameter;
 
@@ -103,7 +104,22 @@ final class DatabaseModule implements ModuleInterface
                     ));
                 }
 
-                return new MigrationTracker($connection, null, $migrationsTable);
+                $clock = null;
+                if ($container->has(ClockInterface::class)) {
+                    $resolvedClock = $container->get(ClockInterface::class);
+                    if (!$resolvedClock instanceof ClockInterface) {
+                        throw new DatabaseException(sprintf(
+                            'Service "%s" must implement %s, got %s.',
+                            ClockInterface::class,
+                            ClockInterface::class,
+                            get_debug_type($resolvedClock),
+                        ));
+                    }
+
+                    $clock = $resolvedClock;
+                }
+
+                return new MigrationTracker($connection, null, $migrationsTable, $clock);
             },
         );
         $builder->alias(MigrationTrackerInterface::class, MigrationTracker::class);

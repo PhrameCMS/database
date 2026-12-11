@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PhrameCms\Database\Tests;
 
+use DateTimeImmutable;
+use DateTimeZone;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
 use PhrameCms\Core\Exception\ContainerException;
@@ -22,6 +24,7 @@ use PhrameCms\Database\Schema\ColumnType;
 use PhrameCms\Database\Schema\SchemaInstallRunner;
 use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
 use Psr\Container\ContainerInterface;
 use stdClass;
 
@@ -442,6 +445,152 @@ final class DatabaseModuleTest extends TestCase
         } catch (DatabaseException $e) {
             self::assertStringContainsString('TaggedContainerInterface', $e->getMessage());
             self::assertStringContainsString(SchemaInstallerInterface::SERVICE_TAG, $e->getMessage());
+        }
+    }
+
+    public function testMigrationTrackerUsesBoundClockInterfaceFromContainer(): void
+    {
+        $frozenClock = new class implements ClockInterface {
+            public function now(): DateTimeImmutable
+            {
+                return new DateTimeImmutable('2026-08-20 19:45:10', new DateTimeZone('+03:00'));
+            }
+        };
+
+        $clockOverrideModule = new class ($frozenClock) implements ModuleInterface {
+            public function __construct(
+                private readonly ClockInterface $clock,
+            ) {}
+
+            public function name(): string
+            {
+                return 'test.clock_override';
+            }
+
+            public function dependencies(): array
+            {
+                return [DatabaseModule::NAME];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $clock = $this->clock;
+                $builder->singleton(ClockInterface::class, static fn(): ClockInterface => $clock);
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $connection = new InMemoryConnection();
+        $kernel = new Kernel([new DatabaseModule($connection), $clockOverrideModule]);
+        $kernel->boot();
+
+        $tracker = $kernel->container()->get(MigrationTrackerInterface::class);
+        self::assertInstanceOf(MigrationTracker::class, $tracker);
+        $tracker->markRun('core', '0001_clock');
+
+        $row = $connection->query()->table(MigrationTracker::DEFAULT_TABLE)->first();
+        self::assertNotNull($row);
+        self::assertSame('2026-08-20 16:45:10', $row['applied_at']);
+    }
+
+    public function testMigrationTrackerFallsBackToDefaultClockWhenContainerHasNoClockBinding(): void
+    {
+        $builder = new class implements ContainerBuilderInterface {
+            public mixed $trackerFactory = null;
+
+            public function singleton(string $id, callable|string $factory, array $tags = []): void
+            {
+                if ($id === MigrationTracker::class) {
+                    $this->trackerFactory = $factory;
+                }
+            }
+
+            public function factory(string $id, callable|string $factory, array $tags = []): void {}
+
+            public function alias(string $alias, string $target): void {}
+
+            public function tag(string $id, string $tag, int $priority = 0): void {}
+
+            /**
+             * @param class-string $class
+             * @param list<string> $tags
+             */
+            public function autowire(string $class, array $tags = [], bool $shared = true): void {}
+        };
+
+        $connection = new InMemoryConnection();
+        $module = new DatabaseModule($connection);
+        $module->register($builder);
+
+        $trackerFactory = $builder->trackerFactory;
+        self::assertIsCallable($trackerFactory);
+
+        $standaloneContainer = new class ($connection) implements ContainerInterface {
+            public function __construct(
+                private readonly ConnectionInterface $connection,
+            ) {}
+
+            public function get(string $id): mixed
+            {
+                if ($id === ConnectionInterface::class) {
+                    return $this->connection;
+                }
+
+                throw new DatabaseException('Unexpected service lookup: ' . $id);
+            }
+
+            public function has(string $id): bool
+            {
+                return $id === ConnectionInterface::class;
+            }
+        };
+
+        $tracker = $trackerFactory($standaloneContainer);
+        self::assertInstanceOf(MigrationTracker::class, $tracker);
+
+        $before = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d H:i:s');
+        $tracker->markRun('core', '0001_standalone');
+        $after = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d H:i:s');
+
+        $row = $connection->query()->table(MigrationTracker::DEFAULT_TABLE)->first();
+        self::assertNotNull($row);
+        self::assertIsString($row['applied_at']);
+        self::assertGreaterThanOrEqual($before, $row['applied_at']);
+        self::assertLessThanOrEqual($after, $row['applied_at']);
+    }
+
+    public function testMigrationTrackerFactoryRejectsOverriddenNonClockService(): void
+    {
+        $overrideModule = new class implements ModuleInterface {
+            public function name(): string
+            {
+                return 'test.bad_clock';
+            }
+
+            public function dependencies(): array
+            {
+                return [DatabaseModule::NAME];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $builder->singleton(ClockInterface::class, static fn(): object => new stdClass());
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([new DatabaseModule(new InMemoryConnection()), $overrideModule]);
+        $kernel->boot();
+
+        try {
+            $kernel->container()->get(MigrationTrackerInterface::class);
+            self::fail('Expected ContainerException wrapping DatabaseException when ClockInterface is overridden.');
+        } catch (ContainerException $e) {
+            self::assertInstanceOf(DatabaseException::class, $e->getPrevious());
+            self::assertStringContainsString(ClockInterface::class, $e->getPrevious()->getMessage());
+            self::assertStringContainsString('must implement', $e->getPrevious()->getMessage());
         }
     }
 }

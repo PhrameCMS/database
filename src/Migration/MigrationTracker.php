@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace PhrameCms\Database\Migration;
 
-use DateTimeImmutable;
 use DateTimeZone;
+use PhrameCms\Core\Clock\SystemClock;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\MigrationTrackerInterface;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
@@ -13,12 +13,15 @@ use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Database\Schema\ColumnType;
 use PhrameCms\Database\Schema\IdentifierValidator;
 use PhrameCms\Database\Schema\TableBlueprint;
+use Psr\Clock\ClockInterface;
 
 final class MigrationTracker implements MigrationTrackerInterface
 {
     public const string DEFAULT_TABLE = 'phrame_migrations';
 
     private readonly SchemaBuilderInterface $schema;
+
+    private readonly ClockInterface $clock;
 
     /**
      * @throws DatabaseException
@@ -27,9 +30,11 @@ final class MigrationTracker implements MigrationTrackerInterface
         private readonly ConnectionInterface $connection,
         ?SchemaBuilderInterface $schema = null,
         private readonly string $tableName = self::DEFAULT_TABLE,
+        ?ClockInterface $clock = null,
     ) {
         IdentifierValidator::assertValid($this->tableName, 'table');
         $this->schema = $schema ?? $connection->schema();
+        $this->clock = $clock ?? new SystemClock(new DateTimeZone('UTC'));
     }
 
     /**
@@ -83,7 +88,7 @@ final class MigrationTracker implements MigrationTrackerInterface
 
         $this->ensureSchema();
 
-        $appliedAt = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d H:i:s');
+        $appliedAt = $this->clock->now()->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
 
         $this->connection->query()
             ->table($this->tableName)
