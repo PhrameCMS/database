@@ -22,7 +22,8 @@
 
 ## Dependencies
 - `doctrine/dbal` (`^4.2`) — internal SQL driver dependency only (never exposed outside `PhrameCms\Database\Driver\Dbal*` and internal builders)
-- `phramecms/core` (`^0.1` via Packagist)
+- `phramecms/core` (`^0.2` via Packagist)
+- `psr/clock` (`^1.0`)
 
 ## Coding Standards
 - PHP `^8.5`, `declare(strict_types=1);` in every PHP file.
