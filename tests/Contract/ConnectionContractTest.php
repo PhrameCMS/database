@@ -503,6 +503,206 @@ abstract class ConnectionContractTest extends TestCase
         self::assertSame('bob@example.test', $bob['email']);
     }
 
+    public function testForeignKeyEnforcementAndReferentialActionsParity(): void
+    {
+        $schema = $this->connection->schema();
+
+        $schema->createTable('authors', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::String, length: 64);
+            $table->column('name', ColumnType::String, length: 120);
+            $table->primaryKey('id');
+        });
+
+        $schema->createTable('books_restrict', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::String, length: 64);
+            $table->column('author_id', ColumnType::String, length: 64, nullable: true);
+            $table->column('title', ColumnType::String, length: 120);
+            $table->primaryKey('id');
+            $table->foreignKey(['author_id'], 'authors', ['id'], 'fk_books_restrict_author', 'RESTRICT', 'RESTRICT');
+        });
+
+        $schema->createTable('books_no_action', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::String, length: 64);
+            $table->column('author_id', ColumnType::String, length: 64);
+            $table->primaryKey('id');
+            $table->foreignKey(['author_id'], 'authors', ['id'], 'fk_books_no_action_author', 'NO ACTION', 'NO ACTION');
+        });
+
+        $schema->createTable('books_cascade', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::String, length: 64);
+            $table->column('author_id', ColumnType::String, length: 64);
+            $table->primaryKey('id');
+            $table->foreignKey(['author_id'], 'authors', ['id'], 'fk_books_cascade_author', 'CASCADE', 'CASCADE');
+        });
+
+        $schema->createTable('books_set_null', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::String, length: 64);
+            $table->column('author_id', ColumnType::String, length: 64, nullable: true);
+            $table->primaryKey('id');
+            $table->foreignKey(['author_id'], 'authors', ['id'], 'fk_books_set_null_author', 'SET NULL', 'SET NULL');
+        });
+
+        // 1. Orphan INSERT fails with QueryException
+        try {
+            $this->connection->query()->table('books_restrict')->insert([
+                'id' => 'b-orphan',
+                'author_id' => 'missing-author',
+                'title' => 'Orphan',
+            ]);
+            self::fail('Expected QueryException on foreign key insert violation.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+        self::assertSame(0, $this->connection->query()->table('books_restrict')->count());
+
+        // 2. NULL foreign key is permitted (SQL MATCH SIMPLE)
+        $this->connection->query()->table('books_restrict')->insert([
+            'id' => 'b-null',
+            'author_id' => null,
+            'title' => 'Unassigned',
+        ]);
+        self::assertSame(1, $this->connection->query()->table('books_restrict')->count());
+
+        // Seed parent authors
+        $this->connection->query()->table('authors')->insert(['id' => 'a-restrict', 'name' => 'Ada']);
+        $this->connection->query()->table('authors')->insert(['id' => 'a-no-action', 'name' => 'Grace']);
+        $this->connection->query()->table('authors')->insert(['id' => 'a-cascade', 'name' => 'Alan']);
+        $this->connection->query()->table('authors')->insert(['id' => 'a-set-null', 'name' => 'Edsger']);
+        $this->connection->query()->table('authors')->insert(['id' => 'a-other', 'name' => 'Donald']);
+
+        $this->connection->query()->table('books_restrict')->insert([
+            'id' => 'b-r1',
+            'author_id' => 'a-restrict',
+            'title' => 'Notes',
+        ]);
+        $this->connection->query()->table('books_no_action')->insert([
+            'id' => 'b-n1',
+            'author_id' => 'a-no-action',
+        ]);
+        $this->connection->query()->table('books_cascade')->insert([
+            'id' => 'b-c1',
+            'author_id' => 'a-cascade',
+        ]);
+        $this->connection->query()->table('books_cascade')->insert([
+            'id' => 'b-c2',
+            'author_id' => 'a-other',
+        ]);
+        $this->connection->query()->table('books_set_null')->insert([
+            'id' => 'b-s1',
+            'author_id' => 'a-set-null',
+        ]);
+        $this->connection->query()->table('books_set_null')->insert([
+            'id' => 'b-s2',
+            'author_id' => 'a-other',
+        ]);
+
+        // 3. Orphan UPDATE on child fails atomically
+        try {
+            $this->connection->query()
+                ->table('books_restrict')
+                ->where('id', '=', 'b-r1')
+                ->update(['author_id' => 'missing-author']);
+            self::fail('Expected QueryException on foreign key update violation.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+        $bookR1 = $this->connection->query()->table('books_restrict')->where('id', '=', 'b-r1')->first();
+        self::assertNotNull($bookR1);
+        self::assertSame('a-restrict', $bookR1['author_id']);
+
+        // Updating non-key column on a referenced parent succeeds
+        self::assertSame(
+            1,
+            $this->connection->query()->table('authors')->where('id', '=', 'a-restrict')->update(['name' => 'Ada Lovelace']),
+        );
+
+        // 4. ON DELETE RESTRICT & NO ACTION prevent deleting referenced parent
+        try {
+            $this->connection->query()->table('authors')->where('id', '=', 'a-restrict')->delete();
+            self::fail('Expected QueryException on ON DELETE RESTRICT.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+        self::assertNotNull($this->connection->query()->table('authors')->where('id', '=', 'a-restrict')->first());
+
+        try {
+            $this->connection->query()->table('authors')->where('id', '=', 'a-no-action')->delete();
+            self::fail('Expected QueryException on ON DELETE NO ACTION.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+        self::assertNotNull($this->connection->query()->table('authors')->where('id', '=', 'a-no-action')->first());
+
+        // 5. ON UPDATE RESTRICT & NO ACTION prevent updating referenced parent key
+        try {
+            $this->connection->query()->table('authors')->where('id', '=', 'a-restrict')->update(['id' => 'a-restrict-2']);
+            self::fail('Expected QueryException on ON UPDATE RESTRICT.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+        self::assertNotNull($this->connection->query()->table('authors')->where('id', '=', 'a-restrict')->first());
+
+        try {
+            $this->connection->query()->table('authors')->where('id', '=', 'a-no-action')->update(['id' => 'a-no-action-2']);
+            self::fail('Expected QueryException on ON UPDATE NO ACTION.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+        self::assertNotNull($this->connection->query()->table('authors')->where('id', '=', 'a-no-action')->first());
+
+        // 6. ON UPDATE CASCADE propagates new key to referencing child only
+        self::assertSame(
+            1,
+            $this->connection->query()->table('authors')->where('id', '=', 'a-cascade')->update(['id' => 'a-cascade-2']),
+        );
+        $bookC1 = $this->connection->query()->table('books_cascade')->where('id', '=', 'b-c1')->first();
+        $bookC2 = $this->connection->query()->table('books_cascade')->where('id', '=', 'b-c2')->first();
+        self::assertNotNull($bookC1);
+        self::assertNotNull($bookC2);
+        self::assertSame('a-cascade-2', $bookC1['author_id']);
+        self::assertSame('a-other', $bookC2['author_id']);
+
+        // 7. ON DELETE CASCADE removes referencing child rows only
+        self::assertSame(
+            1,
+            $this->connection->query()->table('authors')->where('id', '=', 'a-cascade-2')->delete(),
+        );
+        self::assertNull($this->connection->query()->table('books_cascade')->where('id', '=', 'b-c1')->first());
+        self::assertNotNull($this->connection->query()->table('books_cascade')->where('id', '=', 'b-c2')->first());
+
+        // 8. ON UPDATE SET NULL clears referencing child FK column only
+        self::assertSame(
+            1,
+            $this->connection->query()->table('authors')->where('id', '=', 'a-set-null')->update(['id' => 'a-set-null-2']),
+        );
+        $bookS1 = $this->connection->query()->table('books_set_null')->where('id', '=', 'b-s1')->first();
+        $bookS2 = $this->connection->query()->table('books_set_null')->where('id', '=', 'b-s2')->first();
+        self::assertNotNull($bookS1);
+        self::assertNotNull($bookS2);
+        self::assertNull($bookS1['author_id']);
+        self::assertSame('a-other', $bookS2['author_id']);
+
+        // Re-link b-s1 to a-set-null-2 and verify ON DELETE SET NULL
+        $this->connection->query()->table('books_set_null')->where('id', '=', 'b-s1')->update(['author_id' => 'a-set-null-2']);
+        self::assertSame(
+            1,
+            $this->connection->query()->table('authors')->where('id', '=', 'a-set-null-2')->delete(),
+        );
+        $bookS1AfterDelete = $this->connection->query()->table('books_set_null')->where('id', '=', 'b-s1')->first();
+        $bookS2AfterDelete = $this->connection->query()->table('books_set_null')->where('id', '=', 'b-s2')->first();
+        self::assertNotNull($bookS1AfterDelete);
+        self::assertNull($bookS1AfterDelete['author_id']);
+        self::assertNotNull($bookS2AfterDelete);
+        self::assertSame('a-other', $bookS2AfterDelete['author_id']);
+
+        // Clean teardown: children before parent
+        $schema->dropTableIfExists('books_restrict');
+        $schema->dropTableIfExists('books_no_action');
+        $schema->dropTableIfExists('books_cascade');
+        $schema->dropTableIfExists('books_set_null');
+        $schema->dropTableIfExists('authors');
+    }
+
     public function testInvalidOperatorsIdentifiersAndArgumentsThrowQueryOrSchemaException(): void
     {
         $this->createArticlesTable();

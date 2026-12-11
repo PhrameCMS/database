@@ -258,6 +258,17 @@ final class InMemoryConnectionTest extends TestCase
             }
         }
 
+        // Parent tables required for foreign key references
+        $schema->createTable('users', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->primaryKey('id');
+        });
+        $schema->createTable('orgs', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer, autoIncrement: true);
+            $table->primaryKey('id');
+        });
+        $conn->query()->table('users')->insert(['id' => 1]);
+
         // Valid table with FK and rows
         $schema->createTable('docs', static function (TableBlueprint $table): void {
             $table->column('id', ColumnType::Integer, autoIncrement: true);
@@ -362,5 +373,237 @@ final class InMemoryConnectionTest extends TestCase
                 self::assertStringContainsString('does not exist', $e->getMessage());
             }
         }
+    }
+
+    public function testForeignKeyDdlValidationDropProtectionAndAlterIntegrity(): void
+    {
+        $conn = new InMemoryConnection();
+        $schema = $conn->schema();
+
+        // createTable referencing a missing table throws SchemaException
+        try {
+            $schema->createTable('orphan_child', static function (TableBlueprint $table): void {
+                $table->column('id', ColumnType::Integer);
+                $table->column('parent_id', ColumnType::Integer);
+                $table->primaryKey('id');
+                $table->foreignKey(['parent_id'], 'missing_parent', ['id'], 'fk_missing_parent');
+            });
+            self::fail('Expected SchemaException for missing referenced table.');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('does not exist', $e->getMessage());
+        }
+
+        $schema->createTable('parents', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->column('code', ColumnType::String, length: 32);
+            $table->primaryKey('id');
+            $table->uniqueIndex(['code'], 'uniq_parents_code');
+        });
+
+        // createTable referencing a missing column on an existing table throws SchemaException
+        try {
+            $schema->createTable('bad_ref_col', static function (TableBlueprint $table): void {
+                $table->column('id', ColumnType::Integer);
+                $table->column('parent_id', ColumnType::Integer);
+                $table->primaryKey('id');
+                $table->foreignKey(['parent_id'], 'parents', ['missing_col'], 'fk_bad_ref_col');
+            });
+            self::fail('Expected SchemaException for missing referenced column.');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('does not exist', $e->getMessage());
+        }
+
+        $schema->createTable('children', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->column('parent_code', ColumnType::String, length: 32);
+            $table->primaryKey('id');
+        });
+
+        $conn->query()->table('parents')->insert(['id' => 1, 'code' => 'P1']);
+        $conn->query()->table('children')->insert(['id' => 10, 'parent_code' => 'MISSING']);
+
+        // alterTable adding FK fails when existing rows violate referential integrity
+        try {
+            $schema->alterTable('children', static function (TableBlueprint $table): void {
+                $table->foreignKey(['parent_code'], 'parents', ['code'], 'fk_children_parent_code');
+            });
+            self::fail('Expected SchemaException when existing rows violate newly added FK.');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('referential integrity', $e->getMessage());
+        }
+
+        // Fix orphan row, then adding FK succeeds
+        $conn->query()->table('children')->where('id', '=', 10)->update(['parent_code' => 'P1']);
+        $schema->alterTable('children', static function (TableBlueprint $table): void {
+            $table->foreignKey(['parent_code'], 'parents', ['code'], 'fk_children_parent_code');
+        });
+
+        // Dropping referenced parent column via alterTable throws SchemaException
+        try {
+            $schema->alterTable('parents', static function (TableBlueprint $table): void {
+                $table->dropColumn('code');
+            });
+            self::fail('Expected SchemaException when dropping referenced parent column.');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('referenced by foreign key', $e->getMessage());
+        }
+
+        // Dropping referenced parent table throws SchemaException while child references it
+        try {
+            $schema->dropTableIfExists('parents');
+            self::fail('Expected SchemaException when dropping referenced parent table.');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('referenced by foreign key', $e->getMessage());
+        }
+        self::assertTrue($schema->hasTable('parents'));
+
+        // Dropping child table first allows dropping parent table cleanly
+        $schema->dropTableIfExists('children');
+        $schema->dropTableIfExists('parents');
+        self::assertFalse($schema->hasTable('children'));
+        self::assertFalse($schema->hasTable('parents'));
+    }
+
+    public function testForeignKeyMultiLevelCascadesAtomicitySelfReferenceAndCompositeKeys(): void
+    {
+        $conn = new InMemoryConnection();
+        $schema = $conn->schema();
+
+        // Multi-level cascade: orgs -> projects (CASCADE) -> tasks (RESTRICT)
+        $schema->createTable('orgs', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->primaryKey('id');
+        });
+        $schema->createTable('projects', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->column('org_id', ColumnType::Integer);
+            $table->primaryKey('id');
+            $table->foreignKey(['org_id'], 'orgs', ['id'], 'fk_projects_org', 'CASCADE', 'CASCADE');
+        });
+        $schema->createTable('tasks', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->column('project_id', ColumnType::Integer);
+            $table->primaryKey('id');
+            $table->foreignKey(['project_id'], 'projects', ['id'], 'fk_tasks_project', 'RESTRICT', 'RESTRICT');
+        });
+
+        $conn->query()->table('orgs')->insert(['id' => 1]);
+        $conn->query()->table('projects')->insert(['id' => 10, 'org_id' => 1]);
+        $conn->query()->table('tasks')->insert(['id' => 100, 'project_id' => 10]);
+
+        // Deleting org cascades to project, which is blocked by task RESTRICT -> fully atomic (no rows deleted)
+        try {
+            $conn->query()->table('orgs')->where('id', '=', 1)->delete();
+            self::fail('Expected QueryException when nested RESTRICT blocks cascade delete.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+        self::assertSame(1, $conn->query()->table('orgs')->count());
+        self::assertSame(1, $conn->query()->table('projects')->count());
+        self::assertSame(1, $conn->query()->table('tasks')->count());
+
+        // Deleting task first allows org delete to cascade through projects
+        $conn->query()->table('tasks')->where('id', '=', 100)->delete();
+        self::assertSame(1, $conn->query()->table('orgs')->where('id', '=', 1)->delete());
+        self::assertSame(0, $conn->query()->table('orgs')->count());
+        self::assertSame(0, $conn->query()->table('projects')->count());
+
+        // ON DELETE SET NULL / ON UPDATE SET NULL on NOT NULL column throws QueryException atomically
+        $schema->createTable('strict_parents', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->primaryKey('id');
+        });
+        $schema->createTable('strict_children', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->column('parent_id', ColumnType::Integer);
+            $table->primaryKey('id');
+            $table->foreignKey(['parent_id'], 'strict_parents', ['id'], 'fk_strict_set_null', 'SET NULL', 'SET NULL');
+        });
+        $conn->query()->table('strict_parents')->insert(['id' => 1]);
+        $conn->query()->table('strict_children')->insert(['id' => 1, 'parent_id' => 1]);
+
+        try {
+            $conn->query()->table('strict_parents')->where('id', '=', 1)->delete();
+            self::fail('Expected QueryException for ON DELETE SET NULL on NOT NULL column.');
+        } catch (QueryException $e) {
+            self::assertStringContainsString('cannot be null', $e->getMessage());
+        }
+        self::assertSame(1, $conn->query()->table('strict_parents')->count());
+
+        try {
+            $conn->query()->table('strict_parents')->where('id', '=', 1)->update(['id' => 2]);
+            self::fail('Expected QueryException for ON UPDATE SET NULL on NOT NULL column.');
+        } catch (QueryException $e) {
+            self::assertStringContainsString('cannot be null', $e->getMessage());
+        }
+        self::assertNotNull($conn->query()->table('strict_parents')->where('id', '=', 1)->first());
+
+        // Self-referencing FK: insert, ON UPDATE CASCADE, ON DELETE CASCADE chain, and dropTableIfExists
+        $schema->createTable('categories', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->column('parent_id', ColumnType::Integer, nullable: true);
+            $table->primaryKey('id');
+            $table->foreignKey(['parent_id'], 'categories', ['id'], 'fk_categories_parent', 'CASCADE', 'CASCADE');
+        });
+
+        $conn->query()->table('categories')->insert(['id' => 1, 'parent_id' => null]);
+        $conn->query()->table('categories')->insert(['id' => 2, 'parent_id' => 1]);
+        $conn->query()->table('categories')->insert(['id' => 3, 'parent_id' => 2]);
+        // Self-pointing row succeeds
+        $conn->query()->table('categories')->insert(['id' => 4, 'parent_id' => 4]);
+
+        // Updating root id cascades to direct child
+        self::assertSame(1, $conn->query()->table('categories')->where('id', '=', 1)->update(['id' => 10]));
+        $child2 = $conn->query()->table('categories')->where('id', '=', 2)->first();
+        self::assertNotNull($child2);
+        self::assertSame(10, $child2['parent_id']);
+
+        // Deleting root cascades down the full tree (10 -> 2 -> 3), leaving self-pointing row 4
+        self::assertSame(1, $conn->query()->table('categories')->where('id', '=', 10)->delete());
+        self::assertSame([4], array_column($conn->query()->table('categories')->get(), 'id'));
+
+        // Self-referencing table can be dropped directly
+        $schema->dropTableIfExists('categories');
+        self::assertFalse($schema->hasTable('categories'));
+
+        // Composite FK with MATCH SIMPLE partial-NULL semantics
+        $schema->createTable('tenants', static function (TableBlueprint $table): void {
+            $table->column('region', ColumnType::String, length: 16);
+            $table->column('code', ColumnType::String, length: 16);
+            $table->primaryKey('region', 'code');
+        });
+        $schema->createTable('tenant_items', static function (TableBlueprint $table): void {
+            $table->column('id', ColumnType::Integer);
+            $table->column('region', ColumnType::String, length: 16, nullable: true);
+            $table->column('code', ColumnType::String, length: 16, nullable: true);
+            $table->primaryKey('id');
+            $table->foreignKey(['region', 'code'], 'tenants', ['region', 'code'], 'fk_items_tenant', 'SET NULL', 'CASCADE');
+        });
+
+        $conn->query()->table('tenants')->insert(['region' => 'eu', 'code' => 'a1']);
+        // Partial NULL satisfies MATCH SIMPLE without matching parent
+        $conn->query()->table('tenant_items')->insert(['id' => 1, 'region' => 'eu', 'code' => null]);
+        $conn->query()->table('tenant_items')->insert(['id' => 2, 'region' => 'eu', 'code' => 'a1']);
+
+        // Non-null mismatch is rejected
+        try {
+            $conn->query()->table('tenant_items')->insert(['id' => 3, 'region' => 'eu', 'code' => 'missing']);
+            self::fail('Expected QueryException for composite FK mismatch.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Composite ON UPDATE CASCADE updates both columns
+        $conn->query()->table('tenants')->where('region', '=', 'eu')->update(['code' => 'a2']);
+        $item2 = $conn->query()->table('tenant_items')->where('id', '=', 2)->first();
+        self::assertNotNull($item2);
+        self::assertSame('a2', $item2['code']);
+
+        // Composite ON DELETE SET NULL nulls both FK columns
+        $conn->query()->table('tenants')->where('region', '=', 'eu')->delete();
+        $item2After = $conn->query()->table('tenant_items')->where('id', '=', 2)->first();
+        self::assertNotNull($item2After);
+        self::assertNull($item2After['region']);
+        self::assertNull($item2After['code']);
     }
 }
