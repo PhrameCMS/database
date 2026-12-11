@@ -158,4 +158,30 @@ final class ForeignKeyDefinitionTest extends TestCase
 
         new ForeignKeyDefinition('fk_bad_upd', ['user_id'], 'users', ['id'], onUpdate: 'SET DEFAULT');
     }
+
+    public function testRejectsCaseInsensitiveDuplicateLocalColumns(): void
+    {
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('contains duplicate local column "UserId"');
+
+        new ForeignKeyDefinition('fk_dup', ['userid', 'UserId'], 'users', ['id', 'other_id']);
+    }
+
+    public function testRejectsCaseInsensitiveDuplicateReferencedColumns(): void
+    {
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('contains duplicate referenced column "ID"');
+
+        new ForeignKeyDefinition('fk_dup', ['user_id', 'owner_id'], 'users', ['id', 'ID']);
+    }
+
+    public function testPreservesOriginalCasingForValidIdentifiers(): void
+    {
+        $fk = new ForeignKeyDefinition('fk_Posts_AuthorId', ['AuthorId'], 'Authors', ['Id']);
+
+        self::assertSame('fk_Posts_AuthorId', $fk->name);
+        self::assertSame(['AuthorId'], $fk->columns);
+        self::assertSame('Authors', $fk->referencedTable);
+        self::assertSame(['Id'], $fk->referencedColumns);
+    }
 }

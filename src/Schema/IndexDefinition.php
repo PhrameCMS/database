@@ -31,8 +31,9 @@ final readonly class IndexDefinition
 
         foreach ($columns as $column) {
             IdentifierValidator::assertValid($column, 'column');
+            $columnKey = strtolower($column);
 
-            if (isset($seen[$column])) {
+            if (isset($seen[$columnKey])) {
                 throw new SchemaException(sprintf(
                     'Index "%s" contains duplicate column "%s".',
                     $name,
@@ -40,7 +41,7 @@ final readonly class IndexDefinition
                 ));
             }
 
-            $seen[$column] = true;
+            $seen[$columnKey] = true;
             $normalized[] = $column;
         }
 
