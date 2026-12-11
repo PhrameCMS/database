@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PhrameCms\Database\Tests\Migration;
 
+use DateTimeImmutable;
+use DateTimeZone;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\QueryBuilderInterface;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
@@ -14,6 +16,7 @@ use PhrameCms\Database\Migration\MigrationTracker;
 use PhrameCms\Database\Schema\ColumnType;
 use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
 
 final class MigrationTrackerTest extends TestCase
 {
@@ -131,6 +134,45 @@ final class MigrationTrackerTest extends TestCase
         $this->expectExceptionMessage('Unexpected migration version value');
 
         $tracker->appliedVersions('core');
+    }
+
+    public function testMarkRunUsesInjectedClockAndNormalizesNonUtcTimezoneToUtc(): void
+    {
+        $fake = new FakeMigrationConnection();
+        $frozenClock = new class (new DateTimeImmutable('2026-06-15 14:30:45', new DateTimeZone('+02:00'))) implements ClockInterface {
+            public function __construct(
+                private readonly DateTimeImmutable $now,
+            ) {}
+
+            public function now(): DateTimeImmutable
+            {
+                return $this->now;
+            }
+        };
+
+        $tracker = new MigrationTracker($fake, null, MigrationTracker::DEFAULT_TABLE, $frozenClock);
+        $tracker->markRun('core', '0001_init');
+
+        $rows = $fake->rows[MigrationTracker::DEFAULT_TABLE];
+        self::assertCount(1, $rows);
+        self::assertSame('2026-06-15 12:30:45', $rows[0]['applied_at']);
+    }
+
+    public function testMarkRunDefaultsToUtcSystemClockWhenNoClockIsInjected(): void
+    {
+        $fake = new FakeMigrationConnection();
+        $tracker = new MigrationTracker($fake);
+
+        $before = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d H:i:s');
+        $tracker->markRun('core', '0001_default_clock');
+        $after = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d H:i:s');
+
+        $rows = $fake->rows[MigrationTracker::DEFAULT_TABLE];
+        self::assertCount(1, $rows);
+        $appliedAt = $rows[0]['applied_at'];
+        self::assertIsString($appliedAt);
+        self::assertGreaterThanOrEqual($before, $appliedAt);
+        self::assertLessThanOrEqual($after, $appliedAt);
     }
 }
 
