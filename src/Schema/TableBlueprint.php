@@ -16,6 +16,9 @@ final class TableBlueprint
     /** @var list<string> */
     private array $primaryKey = [];
 
+    /** @var array<string, true> */
+    private array $primaryKeyLookup = [];
+
     /** @var array<string, IndexDefinition> */
     private array $indexes = [];
 
@@ -63,7 +66,9 @@ final class TableBlueprint
             unsigned: $unsigned,
         );
 
-        if (isset($this->columns[$name])) {
+        $key = strtolower($name);
+
+        if (isset($this->columns[$key])) {
             throw new SchemaException(sprintf(
                 'Column "%s" is already defined on table "%s".',
                 $name,
@@ -71,7 +76,7 @@ final class TableBlueprint
             ));
         }
 
-        if (isset($this->droppedColumns[$name])) {
+        if (isset($this->droppedColumns[$key])) {
             throw new SchemaException(sprintf(
                 'Column "%s" cannot be both added and dropped in the same blueprint for table "%s".',
                 $name,
@@ -79,7 +84,7 @@ final class TableBlueprint
             ));
         }
 
-        if ($nullable && in_array($name, $this->primaryKey, true)) {
+        if ($nullable && isset($this->primaryKeyLookup[$key])) {
             throw new SchemaException(sprintf(
                 'Primary key column "%s" on table "%s" cannot be nullable.',
                 $name,
@@ -87,7 +92,7 @@ final class TableBlueprint
             ));
         }
 
-        $this->columns[$name] = $definition;
+        $this->columns[$key] = $definition;
 
         return $this;
     }
@@ -111,13 +116,15 @@ final class TableBlueprint
             ));
         }
 
+        /** @var array<string, true> $seen */
         $seen = [];
         $normalized = [];
 
         foreach ($columns as $column) {
             IdentifierValidator::assertValid($column, 'column');
+            $columnKey = strtolower($column);
 
-            if (isset($seen[$column])) {
+            if (isset($seen[$columnKey])) {
                 throw new SchemaException(sprintf(
                     'Primary key on table "%s" contains duplicate column "%s".',
                     $this->tableName,
@@ -125,7 +132,7 @@ final class TableBlueprint
                 ));
             }
 
-            if (isset($this->columns[$column]) && $this->columns[$column]->nullable) {
+            if (isset($this->columns[$columnKey]) && $this->columns[$columnKey]->nullable) {
                 throw new SchemaException(sprintf(
                     'Primary key column "%s" on table "%s" cannot be nullable.',
                     $column,
@@ -133,11 +140,12 @@ final class TableBlueprint
                 ));
             }
 
-            $seen[$column] = true;
+            $seen[$columnKey] = true;
             $normalized[] = $column;
         }
 
         $this->primaryKey = $normalized;
+        $this->primaryKeyLookup = $seen;
 
         return $this;
     }
@@ -185,8 +193,9 @@ final class TableBlueprint
         }
 
         $resolvedName = $name ?? $this->generateIdentifierName('fk', $columns);
+        $fkKey = strtolower($resolvedName);
 
-        if (isset($this->foreignKeys[$resolvedName])) {
+        if (isset($this->foreignKeys[$fkKey])) {
             throw new SchemaException(sprintf(
                 'Foreign key "%s" is already defined on table "%s".',
                 $resolvedName,
@@ -194,7 +203,7 @@ final class TableBlueprint
             ));
         }
 
-        $this->foreignKeys[$resolvedName] = new ForeignKeyDefinition(
+        $this->foreignKeys[$fkKey] = new ForeignKeyDefinition(
             name: $resolvedName,
             columns: $columns,
             referencedTable: $referencedTable,
@@ -212,8 +221,9 @@ final class TableBlueprint
     public function dropColumn(string $name): self
     {
         IdentifierValidator::assertValid($name, 'column');
+        $key = strtolower($name);
 
-        if (isset($this->columns[$name])) {
+        if (isset($this->columns[$key])) {
             throw new SchemaException(sprintf(
                 'Column "%s" cannot be both added and dropped in the same blueprint for table "%s".',
                 $name,
@@ -221,7 +231,7 @@ final class TableBlueprint
             ));
         }
 
-        if (isset($this->droppedColumns[$name])) {
+        if (isset($this->droppedColumns[$key])) {
             throw new SchemaException(sprintf(
                 'Column "%s" is already marked to be dropped on table "%s".',
                 $name,
@@ -229,7 +239,7 @@ final class TableBlueprint
             ));
         }
 
-        $this->droppedColumns[$name] = $name;
+        $this->droppedColumns[$key] = $name;
 
         return $this;
     }
@@ -293,8 +303,9 @@ final class TableBlueprint
 
         $prefix = $unique ? 'uniq' : 'idx';
         $resolvedName = $name ?? $this->generateIdentifierName($prefix, $columns);
+        $indexKey = strtolower($resolvedName);
 
-        if (isset($this->indexes[$resolvedName])) {
+        if (isset($this->indexes[$indexKey])) {
             throw new SchemaException(sprintf(
                 'Index "%s" is already defined on table "%s".',
                 $resolvedName,
@@ -302,7 +313,7 @@ final class TableBlueprint
             ));
         }
 
-        $this->indexes[$resolvedName] = new IndexDefinition(
+        $this->indexes[$indexKey] = new IndexDefinition(
             name: $resolvedName,
             columns: $columns,
             unique: $unique,

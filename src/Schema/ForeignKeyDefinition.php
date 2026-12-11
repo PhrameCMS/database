@@ -80,8 +80,9 @@ final readonly class ForeignKeyDefinition
 
         foreach ($columns as $column) {
             IdentifierValidator::assertValid($column, 'column');
+            $columnKey = strtolower($column);
 
-            if (isset($seen[$column])) {
+            if (isset($seen[$columnKey])) {
                 throw new SchemaException(sprintf(
                     'Foreign key "%s" contains duplicate %s column "%s".',
                     $fkName,
@@ -90,7 +91,7 @@ final readonly class ForeignKeyDefinition
                 ));
             }
 
-            $seen[$column] = true;
+            $seen[$columnKey] = true;
             $normalized[] = $column;
         }
 

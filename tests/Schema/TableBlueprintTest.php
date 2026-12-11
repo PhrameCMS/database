@@ -314,4 +314,123 @@ final class TableBlueprintTest extends TestCase
 
         $blueprint->column('nickname', ColumnType::String, length: 64);
     }
+
+    public function testPreservesOriginalCasingForValidMixedCaseIdentifiers(): void
+    {
+        $blueprint = (new TableBlueprint('UserProfiles'))
+            ->column('UserId', ColumnType::Integer)
+            ->column('OrgId', ColumnType::Integer)
+            ->column('DisplayName', ColumnType::String, length: 120)
+            ->primaryKey('UserId')
+            ->index(['DisplayName'], 'idx_UserProfiles_DisplayName')
+            ->foreignKey(['OrgId'], 'Orgs', ['OrgId'], 'fk_UserProfiles_Org')
+            ->dropColumn('LegacyBio');
+
+        self::assertSame('UserProfiles', $blueprint->tableName());
+        self::assertSame('UserId', $blueprint->columns()[0]->name);
+        self::assertSame(['UserId'], $blueprint->primaryKeyColumns());
+        self::assertSame('idx_UserProfiles_DisplayName', $blueprint->indexes()[0]->name);
+        self::assertSame(['DisplayName'], $blueprint->indexes()[0]->columns);
+        self::assertSame('fk_UserProfiles_Org', $blueprint->foreignKeys()[0]->name);
+        self::assertSame(['OrgId'], $blueprint->foreignKeys()[0]->columns);
+        self::assertSame(['LegacyBio'], $blueprint->droppedColumns());
+    }
+
+    public function testRejectsCaseInsensitiveDuplicateColumn(): void
+    {
+        $blueprint = (new TableBlueprint('users'))
+            ->column('Email', ColumnType::String, length: 255);
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Column "email" is already defined on table "users".');
+
+        $blueprint->column('email', ColumnType::String, length: 255);
+    }
+
+    public function testRejectsCaseInsensitiveDuplicatePrimaryKeyColumns(): void
+    {
+        $blueprint = new TableBlueprint('users');
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Primary key on table "users" contains duplicate column "ID".');
+
+        $blueprint->primaryKey('id', 'ID');
+    }
+
+    public function testRejectsCaseInsensitiveNullablePrimaryKeyWhenColumnAddedFirst(): void
+    {
+        $blueprint = (new TableBlueprint('users'))
+            ->column('ID', ColumnType::Integer, nullable: true);
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Primary key column "id" on table "users" cannot be nullable.');
+
+        $blueprint->primaryKey('id');
+    }
+
+    public function testRejectsCaseInsensitiveNullablePrimaryKeyWhenPrimaryKeyAddedFirst(): void
+    {
+        $blueprint = (new TableBlueprint('users'))
+            ->primaryKey('ID');
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Primary key column "id" on table "users" cannot be nullable.');
+
+        $blueprint->column('id', ColumnType::Integer, nullable: true);
+    }
+
+    public function testRejectsCaseInsensitiveDuplicateIndexName(): void
+    {
+        $blueprint = (new TableBlueprint('users'))
+            ->index(['email'], 'idx_Foo');
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Index "idx_foo" is already defined on table "users".');
+
+        $blueprint->uniqueIndex(['email'], 'idx_foo');
+    }
+
+    public function testRejectsCaseInsensitiveDuplicateForeignKeyName(): void
+    {
+        $blueprint = (new TableBlueprint('posts'))
+            ->foreignKey(['user_id'], 'users', ['id'], 'fk_Posts_User');
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Foreign key "fk_posts_user" is already defined on table "posts".');
+
+        $blueprint->foreignKey(['author_id'], 'users', ['id'], 'fk_posts_user');
+    }
+
+    public function testRejectsCaseInsensitiveDuplicateDropColumn(): void
+    {
+        $blueprint = (new TableBlueprint('users'))
+            ->dropColumn('Legacy');
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Column "legacy" is already marked to be dropped on table "users".');
+
+        $blueprint->dropColumn('legacy');
+    }
+
+    public function testRejectsCaseInsensitiveDropOfAddedColumn(): void
+    {
+        $blueprint = (new TableBlueprint('users'))
+            ->column('Nickname', ColumnType::String, length: 64);
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Column "nickname" cannot be both added and dropped in the same blueprint for table "users".');
+
+        $blueprint->dropColumn('nickname');
+    }
+
+    public function testRejectsCaseInsensitiveAddOfDroppedColumn(): void
+    {
+        $blueprint = (new TableBlueprint('users'))
+            ->dropColumn('Nickname');
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Column "nickname" cannot be both added and dropped in the same blueprint for table "users".');
+
+        $blueprint->column('nickname', ColumnType::String, length: 64);
+    }
 }

@@ -55,4 +55,20 @@ final class IndexDefinitionTest extends TestCase
 
         new IndexDefinition('idx_dup', ['email', 'email']);
     }
+
+    public function testRejectsCaseInsensitiveDuplicateColumns(): void
+    {
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('Index "idx_dup" contains duplicate column "EMAIL".');
+
+        new IndexDefinition('idx_dup', ['email', 'EMAIL']);
+    }
+
+    public function testPreservesOriginalCasingForValidIdentifiers(): void
+    {
+        $index = new IndexDefinition('idx_Users_CreatedAt', ['UserId', 'CreatedAt'], true);
+
+        self::assertSame('idx_Users_CreatedAt', $index->name);
+        self::assertSame(['UserId', 'CreatedAt'], $index->columns);
+    }
 }
