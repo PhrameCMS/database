@@ -10,6 +10,12 @@
 
 Database abstraction module for **PhrameCMS**, providing portable query building, schema DDL management, and pluggable storage drivers.
 
+## Installation
+
+```bash
+composer require phramecms/database
+```
+
 ## Responsibilities
 
 - **`ConnectionInterface`**: Unified abstraction for parameterized queries, transactions (`beginTransaction`, `commit`, `rollback`, `transactional()`, `afterCommit()`), and driver metadata.
@@ -38,7 +44,16 @@ Database abstraction module for **PhrameCMS**, providing portable query building
 
 - PHP `^8.5`
 - `doctrine/dbal` (`^4.2`, internal SQL driver dependency — strictly encapsulated behind `PhrameCms\Database\Contract\*`)
-- `phramecms/core`
+- `phramecms/core` (`^0.2`)
+- `psr/clock` (`^1.0`)
+
+## Local Verification
+
+```bash
+composer check
+```
+
+Runs PHP syntax linting, PHPStan (`max`), PHP-CS-Fixer (`--dry-run`), and the PHPUnit test suite.
 
 ## Ecosystem
 
