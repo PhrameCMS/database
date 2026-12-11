@@ -31,6 +31,8 @@ use PhrameCms\Database\Schema\TableBlueprint;
  */
 final class InMemoryStore
 {
+    private const int MAX_CASCADE_DEPTH = 64;
+
     /** @var array<string, TableSchema> */
     private array $tables = [];
 
@@ -167,14 +169,11 @@ final class InMemoryStore
         /** @var array<string, ForeignKeyDefinition> $foreignKeys */
         $foreignKeys = [];
         foreach ($blueprint->foreignKeys() as $foreignKey) {
-            $resolvedCols = self::resolveColumnReferences($columns, $foreignKey->columns, $tableName, sprintf('foreign key "%s"', $foreignKey->name));
-            $foreignKeys[strtolower($foreignKey->name)] = new ForeignKeyDefinition(
-                name: $foreignKey->name,
-                columns: $resolvedCols,
-                referencedTable: $foreignKey->referencedTable,
-                referencedColumns: $foreignKey->referencedColumns,
-                onDelete: $foreignKey->onDelete,
-                onUpdate: $foreignKey->onUpdate,
+            $foreignKeys[strtolower($foreignKey->name)] = $this->resolveForeignKey(
+                $foreignKey,
+                $tableName,
+                $key,
+                $columns,
             );
         }
 
@@ -244,6 +243,29 @@ final class InMemoryStore
                     if (isset($droppedCanonical[$fkCol])) {
                         unset($schema['foreignKeys'][$fkKey]);
                         break;
+                    }
+                }
+            }
+
+            foreach ($this->tables as $otherKey => $otherSchema) {
+                $fksToCheck = $otherKey === $key ? $schema['foreignKeys'] : $otherSchema['foreignKeys'];
+                $otherName = $otherKey === $key ? $schema['name'] : $otherSchema['name'];
+
+                foreach ($fksToCheck as $referencingFk) {
+                    if (strtolower($referencingFk->referencedTable) !== $key) {
+                        continue;
+                    }
+
+                    foreach ($referencingFk->referencedColumns as $refCol) {
+                        if (isset($droppedCanonical[$refCol])) {
+                            throw new SchemaException(sprintf(
+                                'Cannot drop column "%s" on table "%s" because it is referenced by foreign key "%s" on table "%s".',
+                                $refCol,
+                                $schema['name'],
+                                $referencingFk->name,
+                                $otherName,
+                            ));
+                        }
                     }
                 }
             }
@@ -340,24 +362,60 @@ final class InMemoryStore
                 ));
             }
 
-            $resolvedCols = self::resolveColumnReferences($schema['columns'], $foreignKey->columns, $schema['name'], sprintf('foreign key "%s"', $foreignKey->name));
-            $schema['foreignKeys'][$fkKey] = new ForeignKeyDefinition(
-                name: $foreignKey->name,
-                columns: $resolvedCols,
-                referencedTable: $foreignKey->referencedTable,
-                referencedColumns: $foreignKey->referencedColumns,
-                onDelete: $foreignKey->onDelete,
-                onUpdate: $foreignKey->onUpdate,
-            );
+            $resolvedFk = $this->resolveForeignKey($foreignKey, $schema['name'], $key, $schema['columns']);
+
+            if ($rows !== []) {
+                $refKey = strtolower($resolvedFk->referencedTable);
+                $parentRows = $refKey === $key ? $rows : $this->rows[$refKey];
+                $parentTuples = self::collectTupleSet($parentRows, $resolvedFk->referencedColumns);
+
+                foreach ($rows as $row) {
+                    $childTuple = self::encodeTuple($row, $resolvedFk->columns, true);
+                    if ($childTuple !== null && !isset($parentTuples[$childTuple])) {
+                        throw new SchemaException(sprintf(
+                            'Cannot add foreign key "%s" on table "%s": existing rows violate referential integrity.',
+                            $resolvedFk->name,
+                            $schema['name'],
+                        ));
+                    }
+                }
+            }
+
+            $schema['foreignKeys'][$fkKey] = $resolvedFk;
         }
 
         $this->tables[$key] = $schema;
         $this->rows[$key] = $rows;
     }
 
+    /**
+     * @throws SchemaException
+     */
     public function dropTableIfExists(string $name): void
     {
         $key = strtolower($name);
+        if (!isset($this->tables[$key])) {
+            return;
+        }
+
+        $tableName = $this->tables[$key]['name'];
+        foreach ($this->tables as $otherKey => $otherSchema) {
+            if ($otherKey === $key) {
+                continue;
+            }
+
+            foreach ($otherSchema['foreignKeys'] as $foreignKey) {
+                if (strtolower($foreignKey->referencedTable) === $key) {
+                    throw new SchemaException(sprintf(
+                        'Cannot drop table "%s" because it is referenced by foreign key "%s" on table "%s".',
+                        $tableName,
+                        $foreignKey->name,
+                        $otherSchema['name'],
+                    ));
+                }
+            }
+        }
+
         unset($this->tables[$key], $this->rows[$key]);
     }
 
@@ -480,17 +538,18 @@ final class InMemoryStore
             ));
         }
 
-        $candidateRows = $this->rows[$key];
-        $candidateRows[] = $row;
+        $stagedRows = $this->rows;
+        $stagedRows[$key][] = $row;
 
-        self::assertRowConstraints($schema, $candidateRows);
+        self::assertRowConstraints($schema, $stagedRows[$key]);
+        $this->assertRowForeignKeys($schema, $row, $stagedRows);
 
         $rowId = $schema['nextRowId'];
         $schema['nextAutoIncrement'] = $nextAutoIncrement;
         $schema['nextRowId'] = $rowId + 1;
 
         $this->tables[$key] = $schema;
-        $this->rows[$key] = $candidateRows;
+        $this->rows = $stagedRows;
         $this->lastInsertId = (string) ($assignedAutoId ?? $rowId);
 
         return 1;
@@ -524,55 +583,83 @@ final class InMemoryStore
             $canonicalUpdates[$canonicalCol] = self::coerceColumnValue($colDef, $value);
         }
 
-        $stagedRows = $this->rows[$key];
-        $affected = 0;
+        $stagedRows = $this->rows;
+        /** @var list<array{old: RowData, new: RowData}> $updatedPairs */
+        $updatedPairs = [];
 
-        foreach ($stagedRows as $index => $row) {
+        foreach ($stagedRows[$key] as $index => $row) {
             if (!$predicate($row)) {
                 continue;
             }
 
+            $oldRow = $row;
             foreach ($canonicalUpdates as $colName => $newValue) {
                 $row[$colName] = $newValue;
             }
 
-            $stagedRows[$index] = $row;
-            $affected++;
+            $stagedRows[$key][$index] = $row;
+            $updatedPairs[] = ['old' => $oldRow, 'new' => $row];
         }
 
-        if ($affected === 0) {
+        if ($updatedPairs === []) {
             return 0;
         }
 
-        self::assertRowConstraints($schema, $stagedRows);
-        $this->rows[$key] = $stagedRows;
+        /** @var array<string, true> $touchedTables */
+        $touchedTables = [$key => true];
+        $this->applyUpdateCascade($stagedRows, $key, $updatedPairs, $touchedTables, 0);
 
-        return $affected;
+        foreach (array_keys($touchedTables) as $touchedKey) {
+            self::assertRowConstraints($this->tables[$touchedKey], $stagedRows[$touchedKey]);
+            $this->assertTableForeignKeys($this->tables[$touchedKey], $stagedRows);
+        }
+
+        $this->rows = $stagedRows;
+
+        return count($updatedPairs);
     }
 
     /**
      * @param callable(RowData): bool $predicate
      * @throws QueryException
+     * @throws UniqueConstraintViolationException
      */
     public function delete(string $table, callable $predicate): int
     {
         $key = strtolower($table);
         $this->requireTable($table);
 
+        $stagedRows = $this->rows;
+        /** @var list<RowData> $remaining */
         $remaining = [];
-        $deleted = 0;
+        /** @var list<RowData> $deletedRows */
+        $deletedRows = [];
 
-        foreach ($this->rows[$key] as $row) {
+        foreach ($stagedRows[$key] as $row) {
             if ($predicate($row)) {
-                $deleted++;
+                $deletedRows[] = $row;
             } else {
                 $remaining[] = $row;
             }
         }
 
-        $this->rows[$key] = $remaining;
+        if ($deletedRows === []) {
+            return 0;
+        }
 
-        return $deleted;
+        $stagedRows[$key] = $remaining;
+        /** @var array<string, true> $touchedTables */
+        $touchedTables = [];
+        $this->applyDeleteCascade($stagedRows, $key, $deletedRows, $touchedTables, 0);
+
+        foreach (array_keys($touchedTables) as $touchedKey) {
+            self::assertRowConstraints($this->tables[$touchedKey], $stagedRows[$touchedKey]);
+            $this->assertTableForeignKeys($this->tables[$touchedKey], $stagedRows);
+        }
+
+        $this->rows = $stagedRows;
+
+        return count($deletedRows);
     }
 
     /**
@@ -772,5 +859,381 @@ final class InMemoryStore
         }
 
         return $value;
+    }
+
+    /**
+     * @param array<string, ColumnDefinition> $localColumns
+     * @throws SchemaException
+     */
+    private function resolveForeignKey(
+        ForeignKeyDefinition $foreignKey,
+        string $tableName,
+        string $tableKey,
+        array $localColumns,
+    ): ForeignKeyDefinition {
+        $resolvedLocalCols = self::resolveColumnReferences(
+            $localColumns,
+            $foreignKey->columns,
+            $tableName,
+            sprintf('foreign key "%s"', $foreignKey->name),
+        );
+
+        $refTableKey = strtolower($foreignKey->referencedTable);
+        if ($refTableKey === $tableKey) {
+            $refTableName = $tableName;
+            $refTableColumns = $localColumns;
+        } else {
+            if (!isset($this->tables[$refTableKey])) {
+                throw new SchemaException(sprintf(
+                    'Referenced table "%s" for foreign key "%s" on table "%s" does not exist.',
+                    $foreignKey->referencedTable,
+                    $foreignKey->name,
+                    $tableName,
+                ));
+            }
+
+            $refTableName = $this->tables[$refTableKey]['name'];
+            $refTableColumns = $this->tables[$refTableKey]['columns'];
+        }
+
+        $resolvedRefCols = self::resolveColumnReferences(
+            $refTableColumns,
+            $foreignKey->referencedColumns,
+            $refTableName,
+            sprintf('foreign key "%s"', $foreignKey->name),
+        );
+
+        return new ForeignKeyDefinition(
+            name: $foreignKey->name,
+            columns: $resolvedLocalCols,
+            referencedTable: $refTableName,
+            referencedColumns: $resolvedRefCols,
+            onDelete: $foreignKey->onDelete,
+            onUpdate: $foreignKey->onUpdate,
+        );
+    }
+
+    /**
+     * @param TableSchema $schema
+     * @param RowData $row
+     * @param array<string, list<RowData>> $allRows
+     * @throws QueryException
+     */
+    private function assertRowForeignKeys(array $schema, array $row, array $allRows): void
+    {
+        foreach ($schema['foreignKeys'] as $foreignKey) {
+            $childTuple = self::encodeTuple($row, $foreignKey->columns, true);
+            if ($childTuple === null) {
+                continue;
+            }
+
+            $refKey = strtolower($foreignKey->referencedTable);
+            $parentTuples = self::collectTupleSet($allRows[$refKey], $foreignKey->referencedColumns);
+
+            if (!isset($parentTuples[$childTuple])) {
+                throw new QueryException(sprintf(
+                    'Foreign key constraint "%s" violated on table "%s": referenced row in "%s" (%s) does not exist.',
+                    $foreignKey->name,
+                    $schema['name'],
+                    $foreignKey->referencedTable,
+                    implode(', ', $foreignKey->referencedColumns),
+                ));
+            }
+        }
+    }
+
+    /**
+     * @param TableSchema $schema
+     * @param array<string, list<RowData>> $allRows
+     * @throws QueryException
+     */
+    private function assertTableForeignKeys(array $schema, array $allRows): void
+    {
+        if ($schema['foreignKeys'] === []) {
+            return;
+        }
+
+        $tableKey = strtolower($schema['name']);
+        $rows = $allRows[$tableKey];
+
+        foreach ($schema['foreignKeys'] as $foreignKey) {
+            $refKey = strtolower($foreignKey->referencedTable);
+            $parentTuples = self::collectTupleSet($allRows[$refKey], $foreignKey->referencedColumns);
+
+            foreach ($rows as $row) {
+                $childTuple = self::encodeTuple($row, $foreignKey->columns, true);
+                if ($childTuple !== null && !isset($parentTuples[$childTuple])) {
+                    throw new QueryException(sprintf(
+                        'Foreign key constraint "%s" violated on table "%s": referenced row in "%s" (%s) does not exist.',
+                        $foreignKey->name,
+                        $schema['name'],
+                        $foreignKey->referencedTable,
+                        implode(', ', $foreignKey->referencedColumns),
+                    ));
+                }
+            }
+        }
+    }
+
+    /**
+     * @param array<string, list<RowData>> $stagedRows
+     * @param list<RowData> $deletedRows
+     * @param array<string, true> $touchedTables
+     * @throws QueryException
+     */
+    private function applyDeleteCascade(
+        array &$stagedRows,
+        string $tableKey,
+        array $deletedRows,
+        array &$touchedTables,
+        int $depth,
+    ): void {
+        if ($depth > self::MAX_CASCADE_DEPTH) {
+            throw new QueryException(sprintf(
+                'Maximum foreign key cascade depth (%d) exceeded while deleting from table "%s".',
+                self::MAX_CASCADE_DEPTH,
+                $this->tables[$tableKey]['name'],
+            ));
+        }
+
+        $parentName = $this->tables[$tableKey]['name'];
+
+        foreach ($this->tables as $childKey => $childSchema) {
+            foreach ($childSchema['foreignKeys'] as $foreignKey) {
+                if (strtolower($foreignKey->referencedTable) !== $tableKey) {
+                    continue;
+                }
+
+                $remainingParentTuples = self::collectTupleSet($stagedRows[$tableKey], $foreignKey->referencedColumns);
+                /** @var array<string, true> $deletedTuples */
+                $deletedTuples = [];
+                foreach ($deletedRows as $deletedRow) {
+                    $tuple = self::encodeTuple($deletedRow, $foreignKey->referencedColumns, true);
+                    if ($tuple !== null && !isset($remainingParentTuples[$tuple])) {
+                        $deletedTuples[$tuple] = true;
+                    }
+                }
+
+                if ($deletedTuples === []) {
+                    continue;
+                }
+
+                if ($foreignKey->onDelete === 'RESTRICT' || $foreignKey->onDelete === 'NO ACTION') {
+                    foreach ($stagedRows[$childKey] as $childRow) {
+                        $childTuple = self::encodeTuple($childRow, $foreignKey->columns, true);
+                        if ($childTuple !== null && isset($deletedTuples[$childTuple])) {
+                            throw new QueryException(sprintf(
+                                'Foreign key constraint "%s" violated on table "%s": cannot delete referenced row from "%s".',
+                                $foreignKey->name,
+                                $childSchema['name'],
+                                $parentName,
+                            ));
+                        }
+                    }
+
+                    continue;
+                }
+
+                if ($foreignKey->onDelete === 'CASCADE') {
+                    /** @var list<RowData> $keptChildren */
+                    $keptChildren = [];
+                    /** @var list<RowData> $cascadedDeleted */
+                    $cascadedDeleted = [];
+
+                    foreach ($stagedRows[$childKey] as $childRow) {
+                        $childTuple = self::encodeTuple($childRow, $foreignKey->columns, true);
+                        if ($childTuple !== null && isset($deletedTuples[$childTuple])) {
+                            $cascadedDeleted[] = $childRow;
+                        } else {
+                            $keptChildren[] = $childRow;
+                        }
+                    }
+
+                    if ($cascadedDeleted !== []) {
+                        $stagedRows[$childKey] = $keptChildren;
+                        $this->applyDeleteCascade($stagedRows, $childKey, $cascadedDeleted, $touchedTables, $depth + 1);
+                    }
+
+                    continue;
+                }
+
+                // SET NULL
+                /** @var list<array{old: RowData, new: RowData}> $updatedChildPairs */
+                $updatedChildPairs = [];
+
+                foreach ($stagedRows[$childKey] as $idx => $childRow) {
+                    $childTuple = self::encodeTuple($childRow, $foreignKey->columns, true);
+                    if ($childTuple === null || !isset($deletedTuples[$childTuple])) {
+                        continue;
+                    }
+
+                    $oldChild = $childRow;
+                    foreach ($foreignKey->columns as $fkCol) {
+                        if (!$childSchema['columns'][$fkCol]->nullable) {
+                            throw new QueryException(sprintf(
+                                'Column "%s" on table "%s" cannot be null (triggered by foreign key "%s" ON DELETE SET NULL).',
+                                $fkCol,
+                                $childSchema['name'],
+                                $foreignKey->name,
+                            ));
+                        }
+
+                        $childRow[$fkCol] = null;
+                    }
+
+                    $stagedRows[$childKey][$idx] = $childRow;
+                    $updatedChildPairs[] = ['old' => $oldChild, 'new' => $childRow];
+                }
+
+                if ($updatedChildPairs !== []) {
+                    $touchedTables[$childKey] = true;
+                    $this->applyUpdateCascade($stagedRows, $childKey, $updatedChildPairs, $touchedTables, $depth + 1);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param array<string, list<RowData>> $stagedRows
+     * @param list<array{old: RowData, new: RowData}> $updatedPairs
+     * @param array<string, true> $touchedTables
+     * @throws QueryException
+     */
+    private function applyUpdateCascade(
+        array &$stagedRows,
+        string $tableKey,
+        array $updatedPairs,
+        array &$touchedTables,
+        int $depth,
+    ): void {
+        if ($depth > self::MAX_CASCADE_DEPTH) {
+            throw new QueryException(sprintf(
+                'Maximum foreign key cascade depth (%d) exceeded while updating table "%s".',
+                self::MAX_CASCADE_DEPTH,
+                $this->tables[$tableKey]['name'],
+            ));
+        }
+
+        $parentName = $this->tables[$tableKey]['name'];
+
+        foreach ($this->tables as $childKey => $childSchema) {
+            foreach ($childSchema['foreignKeys'] as $foreignKey) {
+                if (strtolower($foreignKey->referencedTable) !== $tableKey) {
+                    continue;
+                }
+
+                /** @var array<string, list<string|int|float|bool|null>> $tupleChanges */
+                $tupleChanges = [];
+                foreach ($updatedPairs as $pair) {
+                    $oldTuple = self::encodeTuple($pair['old'], $foreignKey->referencedColumns, true);
+                    if ($oldTuple === null) {
+                        continue;
+                    }
+
+                    $newTuple = self::encodeTuple($pair['new'], $foreignKey->referencedColumns, true);
+                    if ($oldTuple === $newTuple) {
+                        continue;
+                    }
+
+                    $newValues = [];
+                    foreach ($foreignKey->referencedColumns as $refCol) {
+                        $newValues[] = $pair['new'][$refCol] ?? null;
+                    }
+
+                    $tupleChanges[$oldTuple] = $newValues;
+                }
+
+                if ($tupleChanges === []) {
+                    continue;
+                }
+
+                if ($foreignKey->onUpdate === 'RESTRICT' || $foreignKey->onUpdate === 'NO ACTION') {
+                    foreach ($stagedRows[$childKey] as $childRow) {
+                        $childTuple = self::encodeTuple($childRow, $foreignKey->columns, true);
+                        if ($childTuple !== null && isset($tupleChanges[$childTuple])) {
+                            throw new QueryException(sprintf(
+                                'Foreign key constraint "%s" violated on table "%s": cannot update referenced row in "%s".',
+                                $foreignKey->name,
+                                $childSchema['name'],
+                                $parentName,
+                            ));
+                        }
+                    }
+
+                    continue;
+                }
+
+                /** @var list<array{old: RowData, new: RowData}> $cascadedPairs */
+                $cascadedPairs = [];
+
+                foreach ($stagedRows[$childKey] as $idx => $childRow) {
+                    $childTuple = self::encodeTuple($childRow, $foreignKey->columns, true);
+                    if ($childTuple === null || !isset($tupleChanges[$childTuple])) {
+                        continue;
+                    }
+
+                    $oldChild = $childRow;
+
+                    if ($foreignKey->onUpdate === 'CASCADE') {
+                        $newValues = $tupleChanges[$childTuple];
+                        foreach ($foreignKey->columns as $pos => $fkCol) {
+                            $colDef = $childSchema['columns'][$fkCol];
+                            $newVal = $newValues[$pos];
+                            if ($newVal === null && !$colDef->nullable) {
+                                throw new QueryException(sprintf(
+                                    'Column "%s" on table "%s" cannot be null (triggered by foreign key "%s" ON UPDATE CASCADE).',
+                                    $fkCol,
+                                    $childSchema['name'],
+                                    $foreignKey->name,
+                                ));
+                            }
+
+                            $childRow[$fkCol] = self::coerceColumnValue($colDef, $newVal);
+                        }
+                    } else {
+                        // SET NULL
+                        foreach ($foreignKey->columns as $fkCol) {
+                            if (!$childSchema['columns'][$fkCol]->nullable) {
+                                throw new QueryException(sprintf(
+                                    'Column "%s" on table "%s" cannot be null (triggered by foreign key "%s" ON UPDATE SET NULL).',
+                                    $fkCol,
+                                    $childSchema['name'],
+                                    $foreignKey->name,
+                                ));
+                            }
+
+                            $childRow[$fkCol] = null;
+                        }
+                    }
+
+                    $stagedRows[$childKey][$idx] = $childRow;
+                    $cascadedPairs[] = ['old' => $oldChild, 'new' => $childRow];
+                }
+
+                if ($cascadedPairs !== []) {
+                    $touchedTables[$childKey] = true;
+                    $this->applyUpdateCascade($stagedRows, $childKey, $cascadedPairs, $touchedTables, $depth + 1);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param list<RowData> $rows
+     * @param list<string> $columns
+     * @return array<string, true>
+     */
+    private static function collectTupleSet(array $rows, array $columns): array
+    {
+        /** @var array<string, true> $tuples */
+        $tuples = [];
+        foreach ($rows as $row) {
+            $tuple = self::encodeTuple($row, $columns, true);
+            if ($tuple !== null) {
+                $tuples[$tuple] = true;
+            }
+        }
+
+        return $tuples;
     }
 }
