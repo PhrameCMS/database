@@ -19,7 +19,9 @@ use PhrameCms\Database\Exception\UniqueConstraintViolationException;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
 use Psr\Log\LoggerInterface;
+use ReflectionMethod;
 use RuntimeException;
+use SensitiveParameter;
 use Stringable;
 use Throwable;
 
@@ -50,7 +52,7 @@ final class DbalConnectionLoggingTest extends TestCase
 
         self::assertSame('An exception occurred while executing a query: no such table: users', $caught->getMessage());
         self::assertSame(42, $caught->getCode());
-        self::assertNotNull($caught->getPrevious());
+        self::assertNull($caught->getPrevious());
 
         self::assertCount(1, $spy->records());
         $record = $spy->record(0);
@@ -116,7 +118,7 @@ final class DbalConnectionLoggingTest extends TestCase
         }
 
         self::assertSame(19, $uniqueCaught->getCode());
-        self::assertNotNull($uniqueCaught->getPrevious());
+        self::assertNull($uniqueCaught->getPrevious());
         self::assertCount(1, $spy->records());
         $first = $spy->record(0);
         self::assertSame('database', $first['channel']);
@@ -420,7 +422,7 @@ final class DbalConnectionLoggingTest extends TestCase
             DbalConnection::fromDbal($beginDbal, $spy, 200, self::sequenceClock([0.0, 3.5]))->beginTransaction();
             self::fail('Expected TransactionException.');
         } catch (TransactionException $e) {
-            self::assertNotNull($e->getPrevious());
+            self::assertNull($e->getPrevious());
         }
         self::assertCount(3, $spy->records());
         $beginRecord = $spy->record(2);
@@ -561,6 +563,148 @@ final class DbalConnectionLoggingTest extends TestCase
         self::assertSame('error', $record['level']);
         self::assertSame($badSql, $record['context']['sql']);
         self::assertNoValueLeaked($record, 'sqlite-private@example.test');
+    }
+
+    public function testBindValueDriverFailureDoesNotLeakBoundParamsViaPreviousExceptionTrace(): void
+    {
+        $sql = 'SELECT * FROM users WHERE email = ?';
+        $boundSecret = 'bind-secret-99';
+
+        // Simulate a DBAL Driver/PDO bindValue($param, $value) failure where $value sits in the driver stack trace
+        $createBindFailure = static function (int $position, string $value) use ($sql): DriverException {
+            $driverException = new class ('SQLSTATE[HY093]: Invalid parameter number', 'HY093', 93) extends AbstractException {};
+
+            return new DriverException($driverException, new Query($sql, [$position => $value], []));
+        };
+
+        $dbalException = $createBindFailure(1, $boundSecret);
+        self::assertSame([1 => $boundSecret], $dbalException->getQuery()?->getParams());
+        if (ini_get('zend.exception_ignore_args') === '0') {
+            self::assertSame([1, $boundSecret], $dbalException->getTrace()[0]['args'] ?? null);
+        }
+
+        $dbal = self::createStub(Connection::class);
+        $dbal->method('fetchAllAssociative')->willThrowException($dbalException);
+        $dbal->method('executeStatement')->willThrowException($dbalException);
+
+        $spy = new SpyLoggerChannelFactory();
+        $conn = DbalConnection::fromDbal($dbal, $spy, 200, self::sequenceClock([0.0, 4.0, 0.0, 5.0]));
+
+        $selectCaught = null;
+
+        try {
+            $conn->select($sql, [$boundSecret]);
+            self::fail('Expected QueryException.');
+        } catch (QueryException $e) {
+            $selectCaught = $e;
+        }
+
+        self::assertNull($selectCaught->getPrevious());
+        self::assertStringNotContainsString($boundSecret, $selectCaught->getTraceAsString());
+        self::assertCount(1, $spy->records());
+        self::assertNoValueLeaked($spy->record(0), $boundSecret);
+
+        $executeCaught = null;
+
+        try {
+            $conn->execute($sql, [$boundSecret]);
+            self::fail('Expected QueryException.');
+        } catch (QueryException $e) {
+            $executeCaught = $e;
+        }
+
+        self::assertNull($executeCaught->getPrevious());
+        self::assertStringNotContainsString($boundSecret, $executeCaught->getTraceAsString());
+        self::assertCount(2, $spy->records());
+        self::assertNoValueLeaked($spy->record(1), $boundSecret);
+    }
+
+    public function testQueryBuilderLazyPlatformConnectionFailureLogsErrorWithoutLeakingCredentials(): void
+    {
+        $dbal = self::createStub(Connection::class);
+        $dbal->method('getDatabasePlatform')->willThrowException(
+            self::createDbalDriverException('Connection refused for pgsql://app:demo-qb-pass@db.local:5432/app', 77),
+        );
+
+        $spy = new SpyLoggerChannelFactory();
+        $conn = DbalConnection::fromDbal($dbal, $spy, 200, self::sequenceClock([10.0, 18.75]));
+
+        $caught = null;
+
+        try {
+            $conn->query()->table('users')->where('email', '=', 'qb-user@example.test')->get();
+            self::fail('Expected QueryException.');
+        } catch (QueryException $e) {
+            $caught = $e;
+        }
+
+        self::assertSame(77, $caught->getCode());
+        self::assertNull($caught->getPrevious());
+        self::assertStringContainsString('pgsql://app:[REDACTED]@db.local:5432/app', $caught->getMessage());
+        self::assertStringNotContainsString('demo-qb-pass', $caught->getMessage());
+
+        self::assertCount(1, $spy->records());
+        $record = $spy->record(0);
+        self::assertSame('database', $record['channel']);
+        self::assertSame('error', $record['level']);
+        self::assertSame('Database connection failed.', $record['message']);
+        self::assertSame($caught, $record['context']['exception']);
+        self::assertSame(8.75, $record['context']['duration_ms']);
+        self::assertArrayNotHasKey('sql', $record['context']);
+        self::assertNoValueLeaked($record, 'demo-qb-pass');
+        self::assertNoValueLeaked($record, 'qb-user@example.test');
+    }
+
+    public function testParameterValidationErrorsMaskSensitiveArgumentsInStackTrace(): void
+    {
+        foreach (['select' => 'params', 'execute' => 'params', 'normalizeParams' => 'params', 'inferParameterType' => 'value'] as $methodName => $paramName) {
+            $reflection = new ReflectionMethod(DbalConnection::class, $methodName);
+            $matched = false;
+            foreach ($reflection->getParameters() as $parameter) {
+                if ($parameter->getName() === $paramName) {
+                    $matched = true;
+                    self::assertNotEmpty(
+                        $parameter->getAttributes(SensitiveParameter::class),
+                        sprintf('Expected #[SensitiveParameter] on DbalConnection::%s($%s).', $methodName, $paramName),
+                    );
+                }
+            }
+            self::assertTrue($matched);
+        }
+
+        $dbal = self::createStub(Connection::class);
+        $conn = DbalConnection::fromDbal($dbal);
+        $invalidParams = [0 => 'sensitive-mixed-val', 'email' => 'alice@example.test'];
+
+        try {
+            $conn->select('SELECT 1', $invalidParams);
+            self::fail('Expected QueryException.');
+        } catch (QueryException $e) {
+            self::assertStringNotContainsString('sensitive-mixed-val', $e->getTraceAsString());
+            foreach ($e->getTrace() as $frame) {
+                if (($frame['class'] ?? null) === DbalConnection::class) {
+                    foreach ($frame['args'] ?? [] as $arg) {
+                        self::assertNotSame($invalidParams, $arg);
+                    }
+                }
+            }
+        }
+
+        $badValue = ['nested-sensitive'];
+
+        try {
+            $conn->select('SELECT 1', [$badValue]);
+            self::fail('Expected QueryException.');
+        } catch (QueryException $e) {
+            self::assertStringNotContainsString('nested-sensitive', $e->getTraceAsString());
+            foreach ($e->getTrace() as $frame) {
+                if (($frame['class'] ?? null) === DbalConnection::class && $frame['function'] === 'inferParameterType') {
+                    foreach ($frame['args'] ?? [] as $arg) {
+                        self::assertNotSame($badValue, $arg);
+                    }
+                }
+            }
+        }
     }
 
     /**

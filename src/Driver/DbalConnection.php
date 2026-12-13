@@ -16,6 +16,7 @@ use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException as DbalUniqueConstraintViolationException;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Tools\DsnParser;
@@ -430,7 +431,11 @@ final class DbalConnection implements ConnectionInterface
 
     public function query(): QueryBuilderInterface
     {
-        return new DbalQueryBuilder($this, $this->connection);
+        return new DbalQueryBuilder(
+            $this,
+            $this->connection,
+            fn(): AbstractPlatform => $this->resolveQueryPlatform(),
+        );
     }
 
     public function schema(): SchemaBuilderInterface
@@ -443,7 +448,7 @@ final class DbalConnection implements ConnectionInterface
      * @return array{list<mixed>, list<ParameterType>}|array{array<string, mixed>, array<string, ParameterType>}
      * @throws QueryException
      */
-    private static function normalizeParams(array $params): array
+    private static function normalizeParams(#[SensitiveParameter] array $params): array
     {
         if ($params === []) {
             return [[], []];
@@ -494,7 +499,7 @@ final class DbalConnection implements ConnectionInterface
     /**
      * @throws QueryException
      */
-    private static function inferParameterType(mixed $value): ParameterType
+    private static function inferParameterType(#[SensitiveParameter] mixed $value): ParameterType
     {
         return match (true) {
             $value === null => ParameterType::NULL,
@@ -568,37 +573,47 @@ final class DbalConnection implements ConnectionInterface
         }
     }
 
+    /**
+     * @throws QueryException
+     */
+    private function resolveQueryPlatform(): AbstractPlatform
+    {
+        $startedAtMs = $this->nowMs();
+
+        try {
+            return $this->connection->getDatabasePlatform();
+        } catch (DbalException $e) {
+            $exception = self::translateQueryException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database connection failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+            );
+
+            throw $exception;
+        }
+    }
+
     private static function translateDatabaseException(DbalException $e): DatabaseException
     {
-        $sanitized = self::redactCredentials($e->getMessage());
-
-        return new DatabaseException($sanitized, (int) $e->getCode(), $sanitized === $e->getMessage() ? $e : null);
+        return new DatabaseException(self::redactCredentials($e->getMessage()), (int) $e->getCode());
     }
 
     private static function translateQueryException(DbalException $e): QueryException
     {
-        $sanitized = self::redactCredentials($e->getMessage());
-
-        return new QueryException($sanitized, (int) $e->getCode(), $sanitized === $e->getMessage() ? $e : null);
+        return new QueryException(self::redactCredentials($e->getMessage()), (int) $e->getCode());
     }
 
     private static function translateUniqueConstraintViolationException(
         DbalUniqueConstraintViolationException $e,
     ): UniqueConstraintViolationException {
-        $sanitized = self::redactCredentials($e->getMessage());
-
-        return new UniqueConstraintViolationException(
-            $sanitized,
-            (int) $e->getCode(),
-            $sanitized === $e->getMessage() ? $e : null,
-        );
+        return new UniqueConstraintViolationException(self::redactCredentials($e->getMessage()), (int) $e->getCode());
     }
 
     private static function translateTransactionException(DbalException $e): TransactionException
     {
-        $sanitized = self::redactCredentials($e->getMessage());
-
-        return new TransactionException($sanitized, (int) $e->getCode(), $sanitized === $e->getMessage() ? $e : null);
+        return new TransactionException(self::redactCredentials($e->getMessage()), (int) $e->getCode());
     }
 
     private static function redactCredentials(string $message): string

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhrameCms\Database\Driver;
 
+use Closure;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
@@ -52,9 +53,13 @@ final class DbalQueryBuilder implements QueryBuilderInterface
 
     private ?int $offset = null;
 
+    /**
+     * @param ?Closure(): AbstractPlatform $platformResolver Optional platform resolver for connection-failure logging and credential redaction.
+     */
     public function __construct(
         private readonly ConnectionInterface $connection,
         private readonly Connection $dbal,
+        private readonly ?Closure $platformResolver = null,
     ) {}
 
     /**
@@ -511,6 +516,10 @@ final class DbalQueryBuilder implements QueryBuilderInterface
      */
     private function platform(): AbstractPlatform
     {
+        if ($this->platformResolver !== null) {
+            return ($this->platformResolver)();
+        }
+
         try {
             return $this->dbal->getDatabasePlatform();
         } catch (DbalException $e) {
