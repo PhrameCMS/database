@@ -7,6 +7,7 @@ namespace PhrameCms\Database\Tests;
 use DateTimeImmutable;
 use DateTimeZone;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
 use PhrameCms\Core\Exception\ContainerException;
 use PhrameCms\Core\Kernel;
@@ -18,6 +19,7 @@ use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Database\Driver\DbalConnection;
 use PhrameCms\Database\Driver\InMemoryConnection;
 use PhrameCms\Database\Exception\DatabaseException;
+use PhrameCms\Database\Exception\QueryException;
 use PhrameCms\Database\Exception\SchemaException;
 use PhrameCms\Database\Migration\MigrationTracker;
 use PhrameCms\Database\Schema\ColumnType;
@@ -26,7 +28,10 @@ use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
 use Psr\Container\ContainerInterface;
+use Psr\Log\AbstractLogger;
+use Psr\Log\LoggerInterface;
 use stdClass;
+use Stringable;
 
 final class DatabaseModuleTest extends TestCase
 {
@@ -592,5 +597,227 @@ final class DatabaseModuleTest extends TestCase
             self::assertStringContainsString(ClockInterface::class, $e->getPrevious()->getMessage());
             self::assertStringContainsString('must implement', $e->getPrevious()->getMessage());
         }
+    }
+
+    public function testModuleLazilyResolvesLoggerChannelFactoryFromContainerForDbalDsn(): void
+    {
+        $factory = new RecordingDatabaseLoggerFactory();
+
+        $loggingOverrideModule = new class ($factory) implements ModuleInterface {
+            public function __construct(
+                private readonly LoggerChannelFactoryInterface $factory,
+            ) {}
+
+            public function name(): string
+            {
+                return 'test.logging_override';
+            }
+
+            public function dependencies(): array
+            {
+                return [DatabaseModule::NAME];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $factory = $this->factory;
+                $builder->singleton(
+                    LoggerChannelFactoryInterface::class,
+                    static fn(): LoggerChannelFactoryInterface => $factory,
+                );
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([
+            new DatabaseModule('sqlite::memory:', slowQueryThresholdMs: 0),
+            $loggingOverrideModule,
+        ]);
+        $kernel->boot();
+
+        $connection = $kernel->container()->get(ConnectionInterface::class);
+        self::assertInstanceOf(DbalConnection::class, $connection);
+
+        try {
+            $connection->select('SELECT * FROM unknown_table WHERE email = ?', ['lazy@example.test']);
+            self::fail('Expected QueryException.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $records = $factory->records();
+        self::assertCount(1, $records);
+        self::assertSame('database', $records[0]['channel']);
+        self::assertSame('error', $records[0]['level']);
+        self::assertSame('SELECT * FROM unknown_table WHERE email = ?', $records[0]['context']['sql']);
+        self::assertStringNotContainsString('lazy@example.test', $records[0]['message']);
+    }
+
+    public function testModuleHonorsExplicitLoggerFactoryAndRejectsNegativeSlowQueryThreshold(): void
+    {
+        $explicitFactory = new RecordingDatabaseLoggerFactory();
+
+        $kernel = new Kernel([
+            new DatabaseModule(
+                'sqlite::memory:',
+                loggerFactory: $explicitFactory,
+                slowQueryThresholdMs: 1000,
+            ),
+        ]);
+        $kernel->boot();
+
+        $connection = $kernel->container()->get(ConnectionInterface::class);
+        self::assertInstanceOf(DbalConnection::class, $connection);
+
+        try {
+            $connection->select('SELECT * FROM nonexistent_explicit');
+            self::fail('Expected QueryException.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $explicitRecords = $explicitFactory->records();
+        self::assertCount(1, $explicitRecords);
+        self::assertSame('database', $explicitRecords[0]['channel']);
+        self::assertSame('error', $explicitRecords[0]['level']);
+
+        try {
+            new DatabaseModule('sqlite::memory:', slowQueryThresholdMs: -1);
+            self::fail('Expected DatabaseException for negative slowQueryThresholdMs.');
+        } catch (DatabaseException $e) {
+            self::assertStringContainsString('-1', $e->getMessage());
+        }
+    }
+
+    public function testModuleWorksWithoutLoggerFactoryBindingInStandaloneContainerAndRejectsInvalidBinding(): void
+    {
+        // 1. Standalone container without LoggerChannelFactoryInterface binding
+        $builder = new class implements ContainerBuilderInterface {
+            public mixed $connectionFactory = null;
+
+            public function singleton(string $id, callable|string $factory, array $tags = []): void
+            {
+                if ($id === ConnectionInterface::class) {
+                    $this->connectionFactory = $factory;
+                }
+            }
+
+            public function factory(string $id, callable|string $factory, array $tags = []): void {}
+
+            public function alias(string $alias, string $target): void {}
+
+            public function tag(string $id, string $tag, int $priority = 0): void {}
+
+            /**
+             * @param class-string $class
+             * @param list<string> $tags
+             */
+            public function autowire(string $class, array $tags = [], bool $shared = true): void {}
+        };
+
+        $module = new DatabaseModule('sqlite::memory:');
+        $module->register($builder);
+
+        $connectionFactory = $builder->connectionFactory;
+        self::assertIsCallable($connectionFactory);
+
+        $emptyContainer = new class implements ContainerInterface {
+            public function get(string $id): mixed
+            {
+                throw new DatabaseException('Unexpected lookup: ' . $id);
+            }
+
+            public function has(string $id): bool
+            {
+                return false;
+            }
+        };
+
+        $connection = $connectionFactory($emptyContainer);
+        self::assertInstanceOf(DbalConnection::class, $connection);
+
+        // 2. Invalid LoggerChannelFactoryInterface binding rejected with DatabaseException
+        $badLoggerModule = new class implements ModuleInterface {
+            public function name(): string
+            {
+                return 'test.bad_logger';
+            }
+
+            public function dependencies(): array
+            {
+                return [DatabaseModule::NAME];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $builder->singleton(LoggerChannelFactoryInterface::class, static fn(): object => new stdClass());
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([new DatabaseModule('sqlite::memory:'), $badLoggerModule]);
+        $kernel->boot();
+
+        try {
+            $kernel->container()->get(ConnectionInterface::class);
+            self::fail('Expected ContainerException wrapping DatabaseException for invalid LoggerChannelFactoryInterface.');
+        } catch (ContainerException $e) {
+            self::assertInstanceOf(DatabaseException::class, $e->getPrevious());
+            self::assertStringContainsString(LoggerChannelFactoryInterface::class, $e->getPrevious()->getMessage());
+            self::assertStringContainsString('must implement', $e->getPrevious()->getMessage());
+            self::assertStringContainsString('stdClass', $e->getPrevious()->getMessage());
+        }
+    }
+}
+
+final class RecordingDatabaseLoggerFactory implements LoggerChannelFactoryInterface
+{
+    /** @var list<array{channel: string, level: string, message: string, context: array<mixed>}> */
+    private array $records = [];
+
+    public function channel(string $channel): LoggerInterface
+    {
+        return new class ($channel, $this) extends AbstractLogger {
+            public function __construct(
+                private readonly string $channel,
+                private readonly RecordingDatabaseLoggerFactory $factory,
+            ) {}
+
+            /**
+             * @param array<mixed> $context
+             */
+            public function log(mixed $level, string|Stringable $message, array $context = []): void
+            {
+                $this->factory->addRecord(
+                    $this->channel,
+                    is_scalar($level) ? (string) $level : get_debug_type($level),
+                    (string) $message,
+                    $context,
+                );
+            }
+        };
+    }
+
+    /**
+     * @param array<mixed> $context
+     */
+    public function addRecord(string $channel, string $level, string $message, array $context): void
+    {
+        $this->records[] = [
+            'channel' => $channel,
+            'level' => $level,
+            'message' => $message,
+            'context' => $context,
+        ];
+    }
+
+    /**
+     * @return list<array{channel: string, level: string, message: string, context: array<mixed>}>
+     */
+    public function records(): array
+    {
+        return $this->records;
     }
 }

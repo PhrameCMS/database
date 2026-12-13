@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhrameCms\Database\Driver;
 
+use Closure;
 use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver;
@@ -18,6 +19,7 @@ use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Tools\DsnParser;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\QueryBuilderInterface;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
@@ -31,6 +33,11 @@ use Throwable;
 
 final class DbalConnection implements ConnectionInterface
 {
+    public const string LOG_CHANNEL = 'database';
+    public const int DEFAULT_SLOW_QUERY_THRESHOLD_MS = 200;
+
+    private const string REDACTED_VALUE = '[REDACTED]';
+
     /** @var array<string, string> */
     private const array SCHEME_MAPPING = [
         'sqlite' => 'pdo_sqlite',
@@ -45,9 +52,18 @@ final class DbalConnection implements ConnectionInterface
     /** @var list<list<callable(): void>> */
     private array $afterCommitScopes = [];
 
+    /**
+     * @param ?Closure(): float $monotonicClockMs Optional monotonic millisecond clock override.
+     * @throws DatabaseException
+     */
     private function __construct(
         private readonly Connection $connection,
-    ) {}
+        private readonly ?LoggerChannelFactoryInterface $loggerFactory = null,
+        private readonly int $slowQueryThresholdMs = self::DEFAULT_SLOW_QUERY_THRESHOLD_MS,
+        private readonly ?Closure $monotonicClockMs = null,
+    ) {
+        self::assertValidSlowQueryThreshold($this->slowQueryThresholdMs);
+    }
 
     /**
      * Creates a connection from a DSN string (e.g. "sqlite::memory:", "pgsql://...", "mysql://...").
@@ -59,9 +75,23 @@ final class DbalConnection implements ConnectionInterface
         #[SensitiveParameter]
         string $dsn,
         array $driverOptions = [],
+        ?LoggerChannelFactoryInterface $loggerFactory = null,
+        int $slowQueryThresholdMs = self::DEFAULT_SLOW_QUERY_THRESHOLD_MS,
     ): self {
+        self::assertValidSlowQueryThreshold($slowQueryThresholdMs);
+
+        $startedAtMs = self::monotonicNowMs();
+
         if (trim($dsn) === '') {
-            throw new DatabaseException('Database DSN cannot be empty.');
+            $exception = new DatabaseException('Database DSN cannot be empty.');
+            self::emitError(
+                $loggerFactory,
+                'Database connection failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, self::monotonicNowMs()),
+            );
+
+            throw $exception;
         }
 
         try {
@@ -78,18 +108,37 @@ final class DbalConnection implements ConnectionInterface
                 $configuration->setMiddlewares([self::sqliteForeignKeysMiddleware()]);
             }
 
-            return new self(DriverManager::getConnection($params, $configuration));
+            return new self(
+                DriverManager::getConnection($params, $configuration),
+                $loggerFactory,
+                $slowQueryThresholdMs,
+            );
         } catch (DbalException $e) {
-            throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateDatabaseException($e);
+            self::emitError(
+                $loggerFactory,
+                'Database connection failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, self::monotonicNowMs()),
+            );
+
+            throw $exception;
         }
     }
 
     /**
      * Wraps an existing Doctrine DBAL connection behind the vendor-neutral ConnectionInterface.
+     *
+     * @param ?Closure(): float $monotonicClockMs Optional monotonic millisecond clock override.
+     * @throws DatabaseException
      */
-    public static function fromDbal(Connection $connection): self
-    {
-        return new self($connection);
+    public static function fromDbal(
+        Connection $connection,
+        ?LoggerChannelFactoryInterface $loggerFactory = null,
+        int $slowQueryThresholdMs = self::DEFAULT_SLOW_QUERY_THRESHOLD_MS,
+        ?Closure $monotonicClockMs = null,
+    ): self {
+        return new self($connection, $loggerFactory, $slowQueryThresholdMs, $monotonicClockMs);
     }
 
     /**
@@ -97,10 +146,20 @@ final class DbalConnection implements ConnectionInterface
      */
     public function driverName(): string
     {
+        $startedAtMs = $this->nowMs();
+
         try {
             $platform = $this->connection->getDatabasePlatform();
         } catch (DbalException $e) {
-            throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateDatabaseException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database connection failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+            );
+
+            throw $exception;
         }
 
         return match (true) {
@@ -116,15 +175,29 @@ final class DbalConnection implements ConnectionInterface
      * @return list<array<string, mixed>>
      * @throws QueryException
      */
-    public function select(string $sql, array $params = []): array
+    public function select(string $sql, #[SensitiveParameter] array $params = []): array
     {
         [$normalizedParams, $types] = self::normalizeParams($params);
+        $startedAtMs = $this->nowMs();
 
         try {
-            return $this->connection->fetchAllAssociative($sql, $normalizedParams, $types);
+            $rows = $this->connection->fetchAllAssociative($sql, $normalizedParams, $types);
         } catch (DbalException $e) {
-            throw new QueryException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateQueryException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database query execution failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+                $sql,
+            );
+
+            throw $exception;
         }
+
+        $this->logSlowQueryIfNeeded($sql, self::elapsedMs($startedAtMs, $this->nowMs()));
+
+        return $rows;
     }
 
     /**
@@ -132,17 +205,40 @@ final class DbalConnection implements ConnectionInterface
      * @throws QueryException
      * @throws UniqueConstraintViolationException
      */
-    public function execute(string $sql, array $params = []): int
+    public function execute(string $sql, #[SensitiveParameter] array $params = []): int
     {
         [$normalizedParams, $types] = self::normalizeParams($params);
+        $startedAtMs = $this->nowMs();
 
         try {
-            return (int) $this->connection->executeStatement($sql, $normalizedParams, $types);
+            $affected = (int) $this->connection->executeStatement($sql, $normalizedParams, $types);
         } catch (DbalUniqueConstraintViolationException $e) {
-            throw new UniqueConstraintViolationException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateUniqueConstraintViolationException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database query execution failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+                $sql,
+            );
+
+            throw $exception;
         } catch (DbalException $e) {
-            throw new QueryException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateQueryException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database query execution failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+                $sql,
+            );
+
+            throw $exception;
         }
+
+        $this->logSlowQueryIfNeeded($sql, self::elapsedMs($startedAtMs, $this->nowMs()));
+
+        return $affected;
     }
 
     /**
@@ -150,6 +246,8 @@ final class DbalConnection implements ConnectionInterface
      */
     public function lastInsertId(?string $name = null): string
     {
+        $startedAtMs = $this->nowMs();
+
         try {
             if ($name !== null && $name !== '' && $this->connection->getDatabasePlatform() instanceof PostgreSQLPlatform) {
                 $value = $this->connection->fetchOne('SELECT CURRVAL(?)', [$name], [ParameterType::STRING]);
@@ -163,7 +261,15 @@ final class DbalConnection implements ConnectionInterface
 
             return (string) $this->connection->lastInsertId();
         } catch (DbalException $e) {
-            throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateDatabaseException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database lastInsertId lookup failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+            );
+
+            throw $exception;
         }
     }
 
@@ -172,10 +278,20 @@ final class DbalConnection implements ConnectionInterface
      */
     public function beginTransaction(): void
     {
+        $startedAtMs = $this->nowMs();
+
         try {
             $this->connection->beginTransaction();
         } catch (DbalException $e) {
-            throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateTransactionException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database transaction begin failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+            );
+
+            throw $exception;
         }
 
         $this->afterCommitScopes[] = [];
@@ -190,12 +306,22 @@ final class DbalConnection implements ConnectionInterface
      */
     public function commit(): void
     {
+        $startedAtMs = $this->nowMs();
+
         try {
             $this->connection->commit();
         } catch (DbalException $e) {
             $this->trimScopesToNestingLevel();
 
-            throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateTransactionException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database transaction commit failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+            );
+
+            throw $exception;
         }
 
         $committed = array_pop($this->afterCommitScopes);
@@ -218,12 +344,22 @@ final class DbalConnection implements ConnectionInterface
      */
     public function rollback(): void
     {
+        $startedAtMs = $this->nowMs();
+
         try {
             $this->connection->rollBack();
         } catch (DbalException $e) {
             $this->trimScopesToNestingLevel();
 
-            throw new TransactionException($e->getMessage(), (int) $e->getCode(), $e);
+            $exception = self::translateTransactionException($e);
+            self::emitError(
+                $this->loggerFactory,
+                'Database transaction rollback failed.',
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+            );
+
+            throw $exception;
         }
 
         array_pop($this->afterCommitScopes);
@@ -259,11 +395,11 @@ final class DbalConnection implements ConnectionInterface
             }
 
             if ($e instanceof DbalUniqueConstraintViolationException) {
-                throw new UniqueConstraintViolationException($e->getMessage(), (int) $e->getCode(), $e);
+                throw self::translateUniqueConstraintViolationException($e);
             }
 
             if ($e instanceof DbalException) {
-                throw new DatabaseException($e->getMessage(), (int) $e->getCode(), $e);
+                throw self::translateDatabaseException($e);
             }
 
             throw $e;
@@ -370,6 +506,114 @@ final class DbalConnection implements ConnectionInterface
                 get_debug_type($value),
             )),
         };
+    }
+
+    private function nowMs(): float
+    {
+        return $this->monotonicClockMs !== null
+            ? ($this->monotonicClockMs)()
+            : self::monotonicNowMs();
+    }
+
+    private static function monotonicNowMs(): float
+    {
+        return hrtime(true) / 1_000_000.0;
+    }
+
+    private static function elapsedMs(float $startedAtMs, float $endedAtMs): float
+    {
+        return round(max(0.0, $endedAtMs - $startedAtMs), 3);
+    }
+
+    private function logSlowQueryIfNeeded(string $sql, float $durationMs): void
+    {
+        if ($this->slowQueryThresholdMs > 0 && $durationMs >= $this->slowQueryThresholdMs) {
+            $this->loggerFactory?->channel(self::LOG_CHANNEL)->warning('Slow database query detected.', [
+                'sql' => $sql,
+                'duration_ms' => $durationMs,
+                'threshold_ms' => $this->slowQueryThresholdMs,
+            ]);
+        }
+    }
+
+    private static function emitError(
+        ?LoggerChannelFactoryInterface $loggerFactory,
+        string $message,
+        DatabaseException $exception,
+        float $durationMs,
+        ?string $sql = null,
+    ): void {
+        $context = [
+            'exception' => $exception,
+            'duration_ms' => $durationMs,
+        ];
+
+        if ($sql !== null) {
+            $context['sql'] = $sql;
+        }
+
+        $loggerFactory?->channel(self::LOG_CHANNEL)->error($message, $context);
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    private static function assertValidSlowQueryThreshold(int $slowQueryThresholdMs): void
+    {
+        if ($slowQueryThresholdMs < 0) {
+            throw new DatabaseException(sprintf(
+                'Slow query threshold must be a non-negative integer (milliseconds), got %d.',
+                $slowQueryThresholdMs,
+            ));
+        }
+    }
+
+    private static function translateDatabaseException(DbalException $e): DatabaseException
+    {
+        $sanitized = self::redactCredentials($e->getMessage());
+
+        return new DatabaseException($sanitized, (int) $e->getCode(), $sanitized === $e->getMessage() ? $e : null);
+    }
+
+    private static function translateQueryException(DbalException $e): QueryException
+    {
+        $sanitized = self::redactCredentials($e->getMessage());
+
+        return new QueryException($sanitized, (int) $e->getCode(), $sanitized === $e->getMessage() ? $e : null);
+    }
+
+    private static function translateUniqueConstraintViolationException(
+        DbalUniqueConstraintViolationException $e,
+    ): UniqueConstraintViolationException {
+        $sanitized = self::redactCredentials($e->getMessage());
+
+        return new UniqueConstraintViolationException(
+            $sanitized,
+            (int) $e->getCode(),
+            $sanitized === $e->getMessage() ? $e : null,
+        );
+    }
+
+    private static function translateTransactionException(DbalException $e): TransactionException
+    {
+        $sanitized = self::redactCredentials($e->getMessage());
+
+        return new TransactionException($sanitized, (int) $e->getCode(), $sanitized === $e->getMessage() ? $e : null);
+    }
+
+    private static function redactCredentials(string $message): string
+    {
+        $scrubbed = preg_replace(
+            '/\b([a-z][a-z0-9+._-]*:\/\/[^:@\/\s]*:)([^@\/\s]+)(@)/i',
+            '$1' . self::REDACTED_VALUE . '$3',
+            $message,
+        ) ?? $message;
+
+        return preg_replace(
+            '/\b(password|passwd|pwd)(\s*=\s*)(?:\'[^\']*\'|"[^"]*"|[^\s;,\'"&]+)/i',
+            '$1$2' . self::REDACTED_VALUE,
+            $scrubbed,
+        ) ?? $scrubbed;
     }
 
     private function trimScopesToNestingLevel(): void

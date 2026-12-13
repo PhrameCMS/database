@@ -6,6 +6,7 @@ namespace PhrameCms\Database;
 
 use Closure;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
 use PhrameCms\Core\Contract\TaggedContainerInterface;
 use PhrameCms\Database\Contract\ConnectionInterface;
@@ -33,6 +34,8 @@ final class DatabaseModule implements ModuleInterface
      *     A configured connection instance, a lazy factory callable, or a DSN string
      *     ("memory", "memory://", "sqlite::memory:", "pgsql://...", "mysql://...").
      * @param array<int|string, mixed> $driverOptions Driver options passed to DbalConnection::fromDsn() when $connection is a DSN string.
+     * @param ?LoggerChannelFactoryInterface $loggerFactory Optional logger channel factory override (when null, resolved lazily from the container).
+     * @param int $slowQueryThresholdMs Slow query warning threshold in milliseconds (0 disables slow-query logging).
      * @throws DatabaseException
      */
     public function __construct(
@@ -40,8 +43,17 @@ final class DatabaseModule implements ModuleInterface
         ConnectionInterface|callable|string $connection,
         private readonly string $migrationsTable = MigrationTracker::DEFAULT_TABLE,
         array $driverOptions = [],
+        ?LoggerChannelFactoryInterface $loggerFactory = null,
+        int $slowQueryThresholdMs = DbalConnection::DEFAULT_SLOW_QUERY_THRESHOLD_MS,
     ) {
         IdentifierValidator::assertValid($this->migrationsTable, 'table');
+
+        if ($slowQueryThresholdMs < 0) {
+            throw new DatabaseException(sprintf(
+                'Slow query threshold must be a non-negative integer (milliseconds), got %d.',
+                $slowQueryThresholdMs,
+            ));
+        }
 
         if ($connection instanceof ConnectionInterface) {
             $this->connectionFactory = static fn(): ConnectionInterface => $connection;
@@ -51,9 +63,25 @@ final class DatabaseModule implements ModuleInterface
                 throw new DatabaseException('Database DSN cannot be empty.');
             }
 
-            $this->connectionFactory = static fn(): ConnectionInterface => ($dsn === 'memory' || $dsn === 'memory://')
-                ? new InMemoryConnection()
-                : DbalConnection::fromDsn($dsn, $driverOptions);
+            $this->connectionFactory = static function (ContainerInterface $container) use (
+                $dsn,
+                $driverOptions,
+                $loggerFactory,
+                $slowQueryThresholdMs,
+            ): ConnectionInterface {
+                if ($dsn === 'memory' || $dsn === 'memory://') {
+                    return new InMemoryConnection();
+                }
+
+                $resolvedLoggerFactory = $loggerFactory ?? self::resolveLoggerFactory($container);
+
+                return DbalConnection::fromDsn(
+                    $dsn,
+                    $driverOptions,
+                    $resolvedLoggerFactory,
+                    $slowQueryThresholdMs,
+                );
+            };
         } else {
             $factory = Closure::fromCallable($connection);
             $this->connectionFactory = static function (ContainerInterface $container) use ($factory): ConnectionInterface {
@@ -156,4 +184,26 @@ final class DatabaseModule implements ModuleInterface
     }
 
     public function boot(ContainerInterface $container): void {}
+
+    /**
+     * @throws DatabaseException
+     */
+    private static function resolveLoggerFactory(ContainerInterface $container): ?LoggerChannelFactoryInterface
+    {
+        if (!$container->has(LoggerChannelFactoryInterface::class)) {
+            return null;
+        }
+
+        $resolved = $container->get(LoggerChannelFactoryInterface::class);
+        if (!$resolved instanceof LoggerChannelFactoryInterface) {
+            throw new DatabaseException(sprintf(
+                'Service "%s" must implement %s, got %s.',
+                LoggerChannelFactoryInterface::class,
+                LoggerChannelFactoryInterface::class,
+                get_debug_type($resolved),
+            ));
+        }
+
+        return $resolved;
+    }
 }
