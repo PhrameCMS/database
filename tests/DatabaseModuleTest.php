@@ -406,24 +406,33 @@ final class DatabaseModuleTest extends TestCase
         $builder = new class implements ContainerBuilderInterface {
             public mixed $capturedFactory = null;
 
-            public function singleton(string $id, callable|string $factory, array $tags = []): void
+            public function singleton(string $id, callable|string $factory, array $tags = [], int $priority = 0): void
             {
                 if ($id === SchemaInstallRunner::class) {
                     $this->capturedFactory = $factory;
                 }
             }
 
-            public function factory(string $id, callable|string $factory, array $tags = []): void {}
+            public function factory(string $id, callable|string $factory, array $tags = [], int $priority = 0): void {}
 
-            public function alias(string $alias, string $target): void {}
+            public function alias(string $alias, string $target, int $priority = 0): void {}
 
             public function tag(string $id, string $tag, int $priority = 0): void {}
+
+            public function untag(string $id, string $tag): void {}
 
             /**
              * @param class-string $class
              * @param list<string> $tags
              */
-            public function autowire(string $class, array $tags = [], bool $shared = true): void {}
+            public function autowire(string $class, array $tags = [], bool $shared = true, int $priority = 0): void {}
+
+            public function decorate(string $id, callable $decorator, int $priority = 0): void {}
+
+            public function has(string $id): bool
+            {
+                return false;
+            }
         };
 
         $module = new DatabaseModule(new InMemoryConnection());
@@ -504,24 +513,33 @@ final class DatabaseModuleTest extends TestCase
         $builder = new class implements ContainerBuilderInterface {
             public mixed $trackerFactory = null;
 
-            public function singleton(string $id, callable|string $factory, array $tags = []): void
+            public function singleton(string $id, callable|string $factory, array $tags = [], int $priority = 0): void
             {
                 if ($id === MigrationTracker::class) {
                     $this->trackerFactory = $factory;
                 }
             }
 
-            public function factory(string $id, callable|string $factory, array $tags = []): void {}
+            public function factory(string $id, callable|string $factory, array $tags = [], int $priority = 0): void {}
 
-            public function alias(string $alias, string $target): void {}
+            public function alias(string $alias, string $target, int $priority = 0): void {}
 
             public function tag(string $id, string $tag, int $priority = 0): void {}
+
+            public function untag(string $id, string $tag): void {}
 
             /**
              * @param class-string $class
              * @param list<string> $tags
              */
-            public function autowire(string $class, array $tags = [], bool $shared = true): void {}
+            public function autowire(string $class, array $tags = [], bool $shared = true, int $priority = 0): void {}
+
+            public function decorate(string $id, callable $decorator, int $priority = 0): void {}
+
+            public function has(string $id): bool
+            {
+                return false;
+            }
         };
 
         $connection = new InMemoryConnection();
@@ -696,24 +714,33 @@ final class DatabaseModuleTest extends TestCase
         $builder = new class implements ContainerBuilderInterface {
             public mixed $connectionFactory = null;
 
-            public function singleton(string $id, callable|string $factory, array $tags = []): void
+            public function singleton(string $id, callable|string $factory, array $tags = [], int $priority = 0): void
             {
                 if ($id === ConnectionInterface::class) {
                     $this->connectionFactory = $factory;
                 }
             }
 
-            public function factory(string $id, callable|string $factory, array $tags = []): void {}
+            public function factory(string $id, callable|string $factory, array $tags = [], int $priority = 0): void {}
 
-            public function alias(string $alias, string $target): void {}
+            public function alias(string $alias, string $target, int $priority = 0): void {}
 
             public function tag(string $id, string $tag, int $priority = 0): void {}
+
+            public function untag(string $id, string $tag): void {}
 
             /**
              * @param class-string $class
              * @param list<string> $tags
              */
-            public function autowire(string $class, array $tags = [], bool $shared = true): void {}
+            public function autowire(string $class, array $tags = [], bool $shared = true, int $priority = 0): void {}
+
+            public function decorate(string $id, callable $decorator, int $priority = 0): void {}
+
+            public function has(string $id): bool
+            {
+                return false;
+            }
         };
 
         $module = new DatabaseModule('sqlite::memory:');
