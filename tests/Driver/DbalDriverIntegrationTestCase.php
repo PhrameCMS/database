@@ -4,17 +4,23 @@ declare(strict_types=1);
 
 namespace PhrameCms\Database\Tests\Driver;
 
+use DateTimeImmutable;
 use Doctrine\DBAL\Exception as DbalException;
+use PhrameCms\Core\Exception\IdempotencyConflictException;
+use PhrameCms\Core\Operation\OperationResult;
 use PhrameCms\Database\Driver\DbalConnection;
 use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Database\Exception\QueryException;
 use PhrameCms\Database\Exception\SchemaException;
 use PhrameCms\Database\Exception\TransactionException;
 use PhrameCms\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Idempotency\DatabaseIdempotencyStore;
+use PhrameCms\Database\Idempotency\IdempotencySchemaInstaller;
 use PhrameCms\Database\Migration\MigrationTracker;
 use PhrameCms\Database\Schema\ColumnType;
 use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
 use RuntimeException;
 
 abstract class DbalDriverIntegrationTestCase extends TestCase
@@ -516,6 +522,84 @@ abstract class DbalDriverIntegrationTestCase extends TestCase
         // Re-marking an already applied migration throws UniqueConstraintViolationException
         $this->expectException(UniqueConstraintViolationException::class);
         $tracker->markRun('core', '0001_init');
+    }
+
+    public function testIdempotencySchemaInstallerAndStoreEndToEnd(): void
+    {
+        $installer = new IdempotencySchemaInstaller($this->connection);
+        self::assertFalse($installer->isInstalled());
+
+        // Idempotent installation across SQLite / PostgreSQL / MariaDB
+        $installer->install();
+        $installer->install();
+        self::assertTrue($installer->isInstalled());
+
+        $clock = new class (new DateTimeImmutable('2026-07-01 10:00:00+00:00')) implements ClockInterface {
+            public function __construct(
+                private DateTimeImmutable $now,
+            ) {}
+
+            public function now(): DateTimeImmutable
+            {
+                return $this->now;
+            }
+
+            public function setNow(string $timestamp): void
+            {
+                $this->now = new DateTimeImmutable($timestamp);
+            }
+        };
+
+        $writer = new DatabaseIdempotencyStore($this->connection, $clock, ttlSeconds: 60);
+        $reader = new DatabaseIdempotencyStore($this->connection, $clock, ttlSeconds: 60);
+
+        $expected = new OperationResult(
+            data: ['id' => 'node-1', 'ratio' => 2.0, 'published' => true],
+            dryRun: false,
+            diff: ['created' => ['node-1']],
+            target: 'entity:page:node-1',
+            beforeHash: null,
+            afterHash: 'sha256:abc',
+            meta: ['driver' => $this->expectedDriverName()],
+        );
+
+        $writer->put('actor:1', 'entity.create', 'idem-1', $expected, 'hash-1');
+        $writer->put('actor:2', 'entity.create', 'idem-1', new OperationResult(data: ['other' => true]), 'hash-other');
+
+        $replayed = $reader->get('actor:1', 'entity.create', 'idem-1', 'hash-1');
+        self::assertNotNull($replayed);
+        self::assertSame($expected->data, $replayed->data);
+        self::assertSame($expected->diff, $replayed->diff);
+        self::assertSame($expected->target, $replayed->target);
+        self::assertSame($expected->afterHash, $replayed->afterHash);
+        self::assertSame($expected->meta, $replayed->meta);
+
+        // Input-hash mismatch rejects without overwriting
+        try {
+            $reader->get('actor:1', 'entity.create', 'idem-1', 'hash-wrong');
+            self::fail('Expected IdempotencyConflictException on mismatched input hash.');
+        } catch (IdempotencyConflictException $e) {
+            self::assertSame('entity.create', $e->operation());
+            self::assertSame('idem-1', $e->idempotencyKey());
+        }
+
+        // Identical duplicate put inside an active transaction succeeds cleanly (savepoint-safe on PostgreSQL)
+        $this->connection->transactional(static function () use ($writer, $expected): void {
+            $writer->put('actor:1', 'entity.create', 'idem-1', $expected, 'hash-1');
+            $writer->put('actor:1', 'entity.create', 'idem-tx', new OperationResult(data: ['in_tx' => true]), 'hash-tx');
+        });
+        self::assertSame(['in_tx' => true], $reader->get('actor:1', 'entity.create', 'idem-tx', 'hash-tx')?->data);
+
+        // Advance clock past TTL: expired entries are not replayed and can be reused + pruned
+        $clock->setNow('2026-07-01 10:01:00+00:00');
+        self::assertNull($reader->get('actor:1', 'entity.create', 'idem-1', 'hash-1'));
+
+        $writer->put('actor:1', 'entity.create', 'idem-1', new OperationResult(data: ['reused' => true]), 'hash-2');
+        self::assertSame(['reused' => true], $reader->get('actor:1', 'entity.create', 'idem-1', 'hash-2')?->data);
+
+        // actor:2/idem-1 and actor:1/idem-tx are expired; actor:1/idem-1 was refreshed
+        self::assertSame(2, $reader->pruneExpired());
+        self::assertSame(1, $this->connection->query()->table(DatabaseIdempotencyStore::DEFAULT_TABLE)->count());
     }
 
     public function testZeroDbalExceptionsLeakOnDatabaseErrors(): void
