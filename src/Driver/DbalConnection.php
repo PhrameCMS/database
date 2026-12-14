@@ -26,6 +26,7 @@ use PhrameCms\Database\Contract\QueryBuilderInterface;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
 use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\SchemaException;
 use PhrameCms\Database\Exception\TransactionException;
 use PhrameCms\Database\Exception\UniqueConstraintViolationException;
 use ReflectionClass;
@@ -36,8 +37,6 @@ final class DbalConnection implements ConnectionInterface
 {
     public const string LOG_CHANNEL = 'database';
     public const int DEFAULT_SLOW_QUERY_THRESHOLD_MS = 200;
-
-    private const string REDACTED_VALUE = '[REDACTED]';
 
     /** @var array<string, string> */
     private const array SCHEME_MAPPING = [
@@ -440,7 +439,10 @@ final class DbalConnection implements ConnectionInterface
 
     public function schema(): SchemaBuilderInterface
     {
-        return new DbalSchemaBuilder($this->connection);
+        return new DbalSchemaBuilder(
+            $this->connection,
+            fn(): Closure => $this->startSchemaFailureTracker(),
+        );
     }
 
     /**
@@ -595,40 +597,50 @@ final class DbalConnection implements ConnectionInterface
         }
     }
 
+    /**
+     * @return Closure(string, DbalException): SchemaException
+     */
+    private function startSchemaFailureTracker(): Closure
+    {
+        $startedAtMs = $this->nowMs();
+
+        return function (string $message, DbalException $e) use ($startedAtMs): SchemaException {
+            $exception = self::translateSchemaException($e);
+            self::emitError(
+                $this->loggerFactory,
+                $message,
+                $exception,
+                self::elapsedMs($startedAtMs, $this->nowMs()),
+            );
+
+            return $exception;
+        };
+    }
+
     private static function translateDatabaseException(DbalException $e): DatabaseException
     {
-        return new DatabaseException(self::redactCredentials($e->getMessage()), (int) $e->getCode());
+        return new DatabaseException(DbalCredentialRedactor::redact($e->getMessage()), (int) $e->getCode());
     }
 
     private static function translateQueryException(DbalException $e): QueryException
     {
-        return new QueryException(self::redactCredentials($e->getMessage()), (int) $e->getCode());
+        return new QueryException(DbalCredentialRedactor::redact($e->getMessage()), (int) $e->getCode());
+    }
+
+    private static function translateSchemaException(DbalException $e): SchemaException
+    {
+        return new SchemaException(DbalCredentialRedactor::redact($e->getMessage()), (int) $e->getCode());
     }
 
     private static function translateUniqueConstraintViolationException(
         DbalUniqueConstraintViolationException $e,
     ): UniqueConstraintViolationException {
-        return new UniqueConstraintViolationException(self::redactCredentials($e->getMessage()), (int) $e->getCode());
+        return new UniqueConstraintViolationException(DbalCredentialRedactor::redact($e->getMessage()), (int) $e->getCode());
     }
 
     private static function translateTransactionException(DbalException $e): TransactionException
     {
-        return new TransactionException(self::redactCredentials($e->getMessage()), (int) $e->getCode());
-    }
-
-    private static function redactCredentials(string $message): string
-    {
-        $scrubbed = preg_replace(
-            '/\b([a-z][a-z0-9+._-]*:\/\/[^:@\/\s]*:)([^@\/\s]+)(@)/i',
-            '$1' . self::REDACTED_VALUE . '$3',
-            $message,
-        ) ?? $message;
-
-        return preg_replace(
-            '/\b(password|passwd|pwd)(\s*=\s*)(?:\'[^\']*\'|"[^"]*"|[^\s;,\'"&]+)/i',
-            '$1$2' . self::REDACTED_VALUE,
-            $scrubbed,
-        ) ?? $scrubbed;
+        return new TransactionException(DbalCredentialRedactor::redact($e->getMessage()), (int) $e->getCode());
     }
 
     private function trimScopesToNestingLevel(): void

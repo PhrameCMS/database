@@ -9,13 +9,23 @@ use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\AbstractException;
 use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException as DbalUniqueConstraintViolationException;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Query;
+use Doctrine\DBAL\Schema\AbstractSchemaManager;
+use Doctrine\DBAL\Schema\Column;
+use Doctrine\DBAL\Schema\Comparator;
+use Doctrine\DBAL\Schema\Name\OptionallyQualifiedName;
+use Doctrine\DBAL\Schema\Table;
+use Doctrine\DBAL\Types\Types;
 use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Database\Driver\DbalConnection;
 use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Database\Exception\QueryException;
+use PhrameCms\Database\Exception\SchemaException;
 use PhrameCms\Database\Exception\TransactionException;
 use PhrameCms\Database\Exception\UniqueConstraintViolationException;
+use PhrameCms\Database\Schema\ColumnType;
+use PhrameCms\Database\Schema\TableBlueprint;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
 use Psr\Log\LoggerInterface;
@@ -704,6 +714,360 @@ final class DbalConnectionLoggingTest extends TestCase
                     }
                 }
             }
+        }
+    }
+
+    public function testSchemaBuilderLazyConnectionFailuresLogErrorWithoutLeakingCredentials(): void
+    {
+        $spy = new SpyLoggerChannelFactory();
+        $secret = 'demo-schema-conn-pass';
+        $kvSecret = 'demo-schema-kv-pass';
+
+        $dbal = self::createStub(Connection::class);
+        $dbal->method('createSchemaManager')->willThrowException(
+            self::createDbalDriverException(
+                sprintf('Connection refused for pgsql://app:%s@db.local:5432/app; password=%s', $secret, $kvSecret),
+                81,
+            ),
+        );
+
+        $clock = self::sequenceClock([
+            10.0, 14.25,  // createTable
+            20.0, 26.5,   // alterTable
+            30.0, 33.75,  // dropTableIfExists
+            40.0, 41.125, // hasTable
+            50.0, 59.0,   // hasColumn
+        ]);
+        $conn = DbalConnection::fromDbal($dbal, $spy, 200, $clock);
+        $schema = $conn->schema();
+
+        $cases = [
+            [
+                static fn() => $schema->createTable('users', static function (TableBlueprint $b): void {
+                    $b->column('id', ColumnType::Integer);
+                }),
+                4.25,
+            ],
+            [
+                static fn() => $schema->alterTable('users', static function (TableBlueprint $b): void {
+                    $b->column('email', ColumnType::String);
+                }),
+                6.5,
+            ],
+            [
+                static fn() => $schema->dropTableIfExists('users'),
+                3.75,
+            ],
+            [
+                static fn() => $schema->hasTable('users'),
+                1.125,
+            ],
+            [
+                static fn() => $schema->hasColumn('users', 'id'),
+                9.0,
+            ],
+        ];
+
+        foreach ($cases as $index => [$operation, $expectedDurationMs]) {
+            $caught = null;
+
+            try {
+                $operation();
+                self::fail('Expected SchemaException.');
+            } catch (SchemaException $e) {
+                $caught = $e;
+            }
+
+            self::assertSame(81, $caught->getCode());
+            self::assertNull($caught->getPrevious());
+            self::assertStringContainsString('pgsql://app:[REDACTED]@db.local:5432/app', $caught->getMessage());
+            self::assertStringContainsString('password=[REDACTED]', $caught->getMessage());
+            self::assertStringNotContainsString($secret, $caught->getMessage());
+            self::assertStringNotContainsString($kvSecret, $caught->getMessage());
+
+            self::assertCount($index + 1, $spy->records());
+            $record = $spy->record($index);
+            self::assertSame('database', $record['channel']);
+            self::assertSame('error', $record['level']);
+            self::assertSame('Database connection failed.', $record['message']);
+            self::assertSame($caught, $record['context']['exception']);
+            self::assertSame($expectedDurationMs, $record['context']['duration_ms']);
+            self::assertArrayNotHasKey('sql', $record['context']);
+            self::assertNoValueLeaked($record, $secret);
+            self::assertNoValueLeaked($record, $kvSecret);
+        }
+
+        // Also cover lazy getDatabasePlatform() failure inside dropTableIfExists()
+        $platformSecret = 'demo-drop-platform-pass';
+        $dropManager = self::createStub(AbstractSchemaManager::class);
+        $dropManager->method('introspectTableNames')->willReturn([OptionallyQualifiedName::quoted('users')]);
+
+        $dropDbal = self::createStub(Connection::class);
+        $dropDbal->method('createSchemaManager')->willReturn($dropManager);
+        $dropDbal->method('getDatabasePlatform')->willThrowException(
+            self::createDbalDriverException(
+                sprintf('Platform lookup failed for mysql://root:%s@db.local:3306/app', $platformSecret),
+                82,
+            ),
+        );
+
+        $dropConn = DbalConnection::fromDbal($dropDbal, $spy, 200, self::sequenceClock([5.0, 12.75]));
+        $dropCaught = null;
+
+        try {
+            $dropConn->schema()->dropTableIfExists('users');
+            self::fail('Expected SchemaException.');
+        } catch (SchemaException $e) {
+            $dropCaught = $e;
+        }
+
+        self::assertSame(82, $dropCaught->getCode());
+        self::assertNull($dropCaught->getPrevious());
+        self::assertStringContainsString('mysql://root:[REDACTED]@db.local:3306/app', $dropCaught->getMessage());
+        self::assertStringNotContainsString($platformSecret, $dropCaught->getMessage());
+
+        self::assertCount(6, $spy->records());
+        $dropRecord = $spy->record(5);
+        self::assertSame('database', $dropRecord['channel']);
+        self::assertSame('error', $dropRecord['level']);
+        self::assertSame('Database connection failed.', $dropRecord['message']);
+        self::assertSame($dropCaught, $dropRecord['context']['exception']);
+        self::assertSame(7.75, $dropRecord['context']['duration_ms']);
+        self::assertArrayNotHasKey('sql', $dropRecord['context']);
+        self::assertNoValueLeaked($dropRecord, $platformSecret);
+    }
+
+    public function testSchemaBuilderDdlAndIntrospectionFailuresLogErrorWithoutLeakingCredentials(): void
+    {
+        $spy = new SpyLoggerChannelFactory();
+        $secret = 'demo-ddl-pass-99';
+        $ddlException = self::createDbalDriverException(
+            sprintf('DDL failed on pgsql://app:%s@db.local/app (pwd="quoted-ddl-secret")', $secret),
+            91,
+            'CREATE TABLE users (id INT)',
+        );
+
+        // 1. createTable() DDL failure
+        $createManager = self::createStub(AbstractSchemaManager::class);
+        $createManager->method('createTable')->willThrowException($ddlException);
+        $createDbal = self::createStub(Connection::class);
+        $createDbal->method('createSchemaManager')->willReturn($createManager);
+
+        // 2. alterTable() introspection failure
+        $alterIntrospectManager = self::createStub(AbstractSchemaManager::class);
+        $alterIntrospectManager->method('introspectTableByQuotedName')->willThrowException($ddlException);
+        $alterIntrospectDbal = self::createStub(Connection::class);
+        $alterIntrospectDbal->method('createSchemaManager')->willReturn($alterIntrospectManager);
+
+        // 3. alterTable() DDL execution failure
+        $existingTable = Table::editor()
+            ->setQuotedName('users')
+            ->addColumn(Column::editor()->setQuotedName('id')->setTypeName(Types::INTEGER)->create())
+            ->create();
+        $alterExecManager = self::createStub(AbstractSchemaManager::class);
+        $alterExecManager->method('introspectTableByQuotedName')->willReturn($existingTable);
+        $alterExecManager->method('createComparator')->willReturn(new Comparator(new SQLitePlatform()));
+        $alterExecManager->method('alterTable')->willThrowException($ddlException);
+        $alterExecDbal = self::createStub(Connection::class);
+        $alterExecDbal->method('createSchemaManager')->willReturn($alterExecManager);
+
+        // 4. dropTableIfExists() introspection failure
+        $dropIntrospectManager = self::createStub(AbstractSchemaManager::class);
+        $dropIntrospectManager->method('introspectTableNames')->willThrowException($ddlException);
+        $dropIntrospectDbal = self::createStub(Connection::class);
+        $dropIntrospectDbal->method('createSchemaManager')->willReturn($dropIntrospectManager);
+
+        // 5. dropTableIfExists() DDL failure
+        $dropExecManager = self::createStub(AbstractSchemaManager::class);
+        $dropExecManager->method('introspectTableNames')->willReturn([OptionallyQualifiedName::quoted('users')]);
+        $dropExecManager->method('dropTable')->willThrowException($ddlException);
+        $dropExecDbal = self::createStub(Connection::class);
+        $dropExecDbal->method('createSchemaManager')->willReturn($dropExecManager);
+        $dropExecDbal->method('getDatabasePlatform')->willReturn(new SQLitePlatform());
+
+        // 6. hasTable() introspection failure
+        $hasTableManager = self::createStub(AbstractSchemaManager::class);
+        $hasTableManager->method('introspectTableNames')->willThrowException($ddlException);
+        $hasTableDbal = self::createStub(Connection::class);
+        $hasTableDbal->method('createSchemaManager')->willReturn($hasTableManager);
+
+        // 7. hasColumn() introspection failure
+        $hasColumnManager = self::createStub(AbstractSchemaManager::class);
+        $hasColumnManager->method('introspectTableColumnsByQuotedName')->willThrowException($ddlException);
+        $hasColumnDbal = self::createStub(Connection::class);
+        $hasColumnDbal->method('createSchemaManager')->willReturn($hasColumnManager);
+
+        $cases = [
+            [
+                $createDbal,
+                [1.0, 4.5],
+                3.5,
+                static fn(DbalConnection $conn) => $conn->schema()->createTable('users', static function (TableBlueprint $b): void {
+                    $b->column('id', ColumnType::Integer);
+                }),
+            ],
+            [
+                $alterIntrospectDbal,
+                [10.0, 15.25],
+                5.25,
+                static fn(DbalConnection $conn) => $conn->schema()->alterTable('users', static function (TableBlueprint $b): void {
+                    $b->column('email', ColumnType::String);
+                }),
+            ],
+            [
+                $alterExecDbal,
+                [2.0, 11.75],
+                9.75,
+                static fn(DbalConnection $conn) => $conn->schema()->alterTable('users', static function (TableBlueprint $b): void {
+                    $b->column('email', ColumnType::String);
+                }),
+            ],
+            [
+                $dropIntrospectDbal,
+                [0.0, 2.5],
+                2.5,
+                static fn(DbalConnection $conn) => $conn->schema()->dropTableIfExists('users'),
+            ],
+            [
+                $dropExecDbal,
+                [5.0, 13.0],
+                8.0,
+                static fn(DbalConnection $conn) => $conn->schema()->dropTableIfExists('users'),
+            ],
+            [
+                $hasTableDbal,
+                [1.0, 2.25],
+                1.25,
+                static fn(DbalConnection $conn) => $conn->schema()->hasTable('users'),
+            ],
+            [
+                $hasColumnDbal,
+                [3.0, 6.125],
+                3.125,
+                static fn(DbalConnection $conn) => $conn->schema()->hasColumn('users', 'id'),
+            ],
+        ];
+
+        foreach ($cases as $index => [$dbal, $ticks, $expectedDurationMs, $operation]) {
+            $conn = DbalConnection::fromDbal($dbal, $spy, 200, self::sequenceClock($ticks));
+            $caught = null;
+
+            try {
+                $operation($conn);
+                self::fail('Expected SchemaException.');
+            } catch (SchemaException $e) {
+                $caught = $e;
+            }
+
+            self::assertSame(91, $caught->getCode());
+            self::assertNull($caught->getPrevious());
+            self::assertStringContainsString('pgsql://app:[REDACTED]@db.local/app', $caught->getMessage());
+            self::assertStringContainsString('pwd=[REDACTED]', $caught->getMessage());
+            self::assertStringNotContainsString($secret, $caught->getMessage());
+            self::assertStringNotContainsString('quoted-ddl-secret', $caught->getMessage());
+
+            self::assertCount($index + 1, $spy->records());
+            $record = $spy->record($index);
+            self::assertSame('database', $record['channel']);
+            self::assertSame('error', $record['level']);
+            self::assertSame('Database schema operation failed.', $record['message']);
+            self::assertSame($caught, $record['context']['exception']);
+            self::assertSame($expectedDurationMs, $record['context']['duration_ms']);
+            self::assertArrayNotHasKey('sql', $record['context']);
+            self::assertNoValueLeaked($record, $secret);
+            self::assertNoValueLeaked($record, 'quoted-ddl-secret');
+        }
+
+        // 8. createTable() DBAL schema editor failure (primary key referencing undefined column) before createSchemaManager()
+        $editorDbal = self::createStub(Connection::class);
+        $editorConn = DbalConnection::fromDbal($editorDbal, $spy, 200, self::sequenceClock([1.0, 2.5]));
+        $editorCaught = null;
+
+        try {
+            $editorConn->schema()->createTable('users', static function (TableBlueprint $b): void {
+                $b->column('id', ColumnType::Integer);
+                $b->primaryKey('missing_col');
+            });
+            self::fail('Expected SchemaException.');
+        } catch (SchemaException $e) {
+            $editorCaught = $e;
+        }
+
+        self::assertNull($editorCaught->getPrevious());
+        self::assertCount(8, $spy->records());
+        $editorRecord = $spy->record(7);
+        self::assertSame('database', $editorRecord['channel']);
+        self::assertSame('error', $editorRecord['level']);
+        self::assertSame('Database schema operation failed.', $editorRecord['message']);
+        self::assertSame($editorCaught, $editorRecord['context']['exception']);
+        self::assertSame(1.5, $editorRecord['context']['duration_ms']);
+        self::assertArrayNotHasKey('sql', $editorRecord['context']);
+    }
+
+    public function testSchemaBuilderHappyPathsValidationErrorsAndNullLoggerBehavior(): void
+    {
+        $spy = new SpyLoggerChannelFactory();
+        $existingTable = Table::editor()
+            ->setQuotedName('users')
+            ->addColumn(Column::editor()->setQuotedName('id')->setTypeName(Types::INTEGER)->create())
+            ->create();
+
+        $schemaManager = self::createStub(AbstractSchemaManager::class);
+        $schemaManager->method('introspectTableByQuotedName')->willReturn($existingTable);
+        $schemaManager->method('createComparator')->willReturn(new Comparator(new SQLitePlatform()));
+        $schemaManager->method('introspectTableNames')->willReturn([OptionallyQualifiedName::quoted('users')]);
+        $schemaManager->method('introspectTableColumnsByQuotedName')->willReturn([
+            Column::editor()->setQuotedName('id')->setTypeName(Types::INTEGER)->create(),
+        ]);
+
+        $dbal = self::createStub(Connection::class);
+        $dbal->method('createSchemaManager')->willReturn($schemaManager);
+        $dbal->method('getDatabasePlatform')->willReturn(new SQLitePlatform());
+
+        $conn = DbalConnection::fromDbal($dbal, $spy);
+        $schema = $conn->schema();
+
+        $schema->createTable('users', static function (TableBlueprint $b): void {
+            $b->column('id', ColumnType::Integer);
+        });
+        $schema->alterTable('users', static function (TableBlueprint $b): void {
+            $b->column('email', ColumnType::String);
+        });
+        self::assertTrue($schema->hasTable('users'));
+        self::assertTrue($schema->hasColumn('users', 'id'));
+        $schema->dropTableIfExists('users');
+
+        // Client-side validation errors must not log database errors
+        try {
+            $schema->createTable('empty', static function (TableBlueprint $b): void {});
+            self::fail('Expected SchemaException.');
+        } catch (SchemaException) {
+            $this->addToAssertionCount(1);
+        }
+
+        try {
+            $schema->hasTable('bad;table');
+            self::fail('Expected SchemaException.');
+        } catch (SchemaException) {
+            $this->addToAssertionCount(1);
+        }
+
+        self::assertSame([], $spy->records());
+
+        // Null logger still redacts credentials and drops raw DBAL previous exception
+        $failingDbal = self::createStub(Connection::class);
+        $failingDbal->method('createSchemaManager')->willThrowException(
+            self::createDbalDriverException('Auth failed for pgsql://u:demo-null-logger-pass@db.local/app', 44),
+        );
+
+        try {
+            DbalConnection::fromDbal($failingDbal)->schema()->hasTable('users');
+            self::fail('Expected SchemaException.');
+        } catch (SchemaException $e) {
+            self::assertSame(44, $e->getCode());
+            self::assertNull($e->getPrevious());
+            self::assertStringContainsString('pgsql://u:[REDACTED]@db.local/app', $e->getMessage());
+            self::assertStringNotContainsString('demo-null-logger-pass', $e->getMessage());
         }
     }
 
