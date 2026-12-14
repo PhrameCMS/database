@@ -483,7 +483,7 @@ final class DatabaseIdempotencyStoreTest extends TestCase
         }
 
         $dbPath = sys_get_temp_dir() . '/phrame-idempotency-' . bin2hex(random_bytes(8)) . '.sqlite';
-        $dsn = 'sqlite:///' . ltrim($dbPath, '/');
+        $dsn = 'sqlite:///' . $dbPath;
 
         try {
             $clock = $this->createClock('2026-06-01 08:00:00+00:00');
