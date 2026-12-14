@@ -6,7 +6,7 @@
     "require": {
         "php": "^8.5",
         "doctrine/dbal": "^4.2",
-        "phramecms/core": "^0.3.1",
+        "phramecms/core": "^0.3.3",
         "psr/clock": "^1.0"
     },
     "require-dev": {

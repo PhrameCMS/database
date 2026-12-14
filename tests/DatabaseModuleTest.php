@@ -6,11 +6,24 @@ namespace PhrameCms\Database\Tests;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\IdempotencyStoreInterface;
 use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
 use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Core\Contract\OperationInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
 use PhrameCms\Core\Exception\ContainerException;
+use PhrameCms\Core\Exception\IdempotencyConflictException;
 use PhrameCms\Core\Kernel;
+use PhrameCms\Core\Operation\ExecutionContext;
+use PhrameCms\Core\Operation\OperationBus;
+use PhrameCms\Core\Operation\OperationMetadata;
+use PhrameCms\Core\Operation\OperationRegistry;
+use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Operation\OperationResult;
+use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
 use PhrameCms\Database\Contract\ConnectionInterface;
 use PhrameCms\Database\Contract\MigrationTrackerInterface;
 use PhrameCms\Database\Contract\SchemaBuilderInterface;
@@ -21,6 +34,8 @@ use PhrameCms\Database\Driver\InMemoryConnection;
 use PhrameCms\Database\Exception\DatabaseException;
 use PhrameCms\Database\Exception\QueryException;
 use PhrameCms\Database\Exception\SchemaException;
+use PhrameCms\Database\Idempotency\DatabaseIdempotencyStore;
+use PhrameCms\Database\Idempotency\IdempotencySchemaInstaller;
 use PhrameCms\Database\Migration\MigrationTracker;
 use PhrameCms\Database\Schema\ColumnType;
 use PhrameCms\Database\Schema\SchemaInstallRunner;
@@ -355,10 +370,17 @@ final class DatabaseModuleTest extends TestCase
         $report = $runner->installAll();
 
         self::assertSame(['acme.high', 'acme.low', 'acme.default'], $executionOrder);
-        self::assertSame(['acme.high', 'acme.low', 'acme.default'], $report->installers);
-        self::assertSame(['high_table', 'low_table', 'default_table'], $report->tables);
+        self::assertSame(
+            ['acme.high', 'acme.low', IdempotencySchemaInstaller::INSTALLER_NAME, 'acme.default'],
+            $report->installers,
+        );
+        self::assertSame(
+            ['high_table', 'low_table', IdempotencySchemaInstaller::DEFAULT_TABLE, 'default_table'],
+            $report->tables,
+        );
         self::assertTrue($connection->schema()->hasTable('high_table'));
         self::assertTrue($connection->schema()->hasTable('low_table'));
+        self::assertTrue($connection->schema()->hasTable(IdempotencySchemaInstaller::DEFAULT_TABLE));
         self::assertTrue($connection->schema()->hasTable('default_table'));
     }
 
@@ -795,6 +817,200 @@ final class DatabaseModuleTest extends TestCase
             self::assertStringContainsString(LoggerChannelFactoryInterface::class, $e->getPrevious()->getMessage());
             self::assertStringContainsString('must implement', $e->getPrevious()->getMessage());
             self::assertStringContainsString('stdClass', $e->getPrevious()->getMessage());
+        }
+    }
+
+    public function testModuleWiresIdempotencyStoreAndInstallerAndSupersedesKernelFallbackAcrossKernelBoots(): void
+    {
+        $connection = new InMemoryConnection();
+        /** @var \ArrayObject<int, int> $executions */
+        $executions = new \ArrayObject([0]);
+
+        $createAppModule = static function () use ($executions): ModuleInterface {
+            return new class ($executions) implements ModuleInterface {
+                /**
+                 * @param \ArrayObject<int, int> $executions
+                 */
+                public function __construct(
+                    private readonly \ArrayObject $executions,
+                ) {}
+
+                public function name(): string
+                {
+                    return 'test.idempotency_app';
+                }
+
+                public function dependencies(): array
+                {
+                    return [DatabaseModule::NAME];
+                }
+
+                public function register(ContainerBuilderInterface $builder): void
+                {
+                    $builder->singleton(PolicyEnforcerInterface::class, AllowAllPolicyEnforcer::class);
+
+                    $executions = $this->executions;
+                    $builder->singleton(
+                        'test.op.write',
+                        static fn(): OperationInterface => new class ($executions) implements OperationInterface {
+                            /**
+                             * @param \ArrayObject<int, int> $executions
+                             */
+                            public function __construct(
+                                private readonly \ArrayObject $executions,
+                            ) {}
+
+                            public function metadata(): OperationMetadata
+                            {
+                                return new OperationMetadata(
+                                    name: 'test.write',
+                                    description: 'Test write operation',
+                                    inputSchema: [
+                                        'type' => 'object',
+                                        'required' => ['name'],
+                                        'properties' => [
+                                            'name' => ['type' => 'string'],
+                                        ],
+                                        'additionalProperties' => false,
+                                    ],
+                                    outputSchema: ['type' => 'object'],
+                                    mutatesState: true,
+                                );
+                            }
+
+                            public function execute(array $input, ExecutionContext $context): OperationResult
+                            {
+                                $run = ($this->executions[0] ?? 0) + 1;
+                                $this->executions[0] = $run;
+
+                                return new OperationResult(
+                                    data: ['name' => $input['name'], 'run' => $run],
+                                    target: 'item:1',
+                                    afterHash: 'hash-after',
+                                );
+                            }
+                        },
+                        [OperationRegistry::OPERATION_TAG],
+                    );
+                }
+
+                public function boot(ContainerInterface $container): void {}
+            };
+        };
+
+        $actor = new class implements ActorInterface {
+            public function id(): string
+            {
+                return 'agent:1';
+            }
+
+            public function type(): ActorType
+            {
+                return ActorType::Agent;
+            }
+
+            public function onBehalfOf(): ?string
+            {
+                return null;
+            }
+
+            public function sessionId(): ?string
+            {
+                return null;
+            }
+
+            public function scopes(): array
+            {
+                return ['*'];
+            }
+        };
+
+        // Kernel 1: DatabaseModule replaces Kernel's fallback InMemoryIdempotencyStore and installs schema via runner
+        $kernel1 = new Kernel([
+            new DatabaseModule($connection, idempotencyTable: 'custom_idem_records', idempotencyTtlSeconds: 600),
+            $createAppModule(),
+        ]);
+        $kernel1->boot();
+
+        $container1 = $kernel1->container();
+        $store1 = $container1->get(IdempotencyStoreInterface::class);
+        self::assertInstanceOf(DatabaseIdempotencyStore::class, $store1);
+        self::assertSame($store1, $container1->get(DatabaseIdempotencyStore::class));
+        self::assertSame('custom_idem_records', $store1->tableName());
+        self::assertSame(600, $store1->ttlSeconds());
+
+        $installer1 = $container1->get(IdempotencySchemaInstaller::class);
+        self::assertInstanceOf(IdempotencySchemaInstaller::class, $installer1);
+        self::assertSame('custom_idem_records', $installer1->tableName());
+
+        $runner1 = $container1->get(SchemaInstallRunner::class);
+        self::assertInstanceOf(SchemaInstallRunner::class, $runner1);
+        $report = $runner1->installAll();
+        self::assertSame([IdempotencySchemaInstaller::INSTALLER_NAME], $report->installers);
+        self::assertSame(['custom_idem_records'], $report->tables);
+
+        $bus1 = $container1->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus1);
+
+        $first = $bus1->execute(new OperationRequest(
+            operation: 'test.write',
+            input: ['name' => 'Alpha'],
+            context: new ExecutionContext($actor, 'corr-1', idempotencyKey: 'cross-kernel-key'),
+        ));
+        self::assertSame(1, $executions[0]);
+        self::assertSame(['name' => 'Alpha', 'run' => 1], $first->data);
+
+        // Kernel 2: brand-new Kernel instance backed by the same DB replays the stored result without re-running handler
+        $kernel2 = new Kernel([
+            new DatabaseModule($connection, idempotencyTable: 'custom_idem_records', idempotencyTtlSeconds: 600),
+            $createAppModule(),
+        ]);
+        $kernel2->boot();
+
+        $bus2 = $kernel2->container()->get(OperationBus::class);
+        self::assertInstanceOf(OperationBus::class, $bus2);
+
+        $replayed = $bus2->execute(new OperationRequest(
+            operation: 'test.write',
+            input: ['name' => 'Alpha'],
+            context: new ExecutionContext($actor, 'corr-2', idempotencyKey: 'cross-kernel-key'),
+        ));
+        self::assertSame(1, $executions[0]);
+        self::assertSame($first->data, $replayed->data);
+        self::assertSame('item:1', $replayed->target);
+        self::assertSame('hash-after', $replayed->afterHash);
+
+        // Mismatched input on Kernel 2 rejects with IdempotencyConflictException
+        try {
+            $bus2->execute(new OperationRequest(
+                operation: 'test.write',
+                input: ['name' => 'Beta'],
+                context: new ExecutionContext($actor, 'corr-3', idempotencyKey: 'cross-kernel-key'),
+            ));
+            self::fail('Expected IdempotencyConflictException for mismatched payload on Kernel 2.');
+        } catch (IdempotencyConflictException $e) {
+            self::assertSame('test.write', $e->operation());
+            self::assertSame('cross-kernel-key', $e->idempotencyKey());
+        }
+        self::assertSame(1, $executions[0]);
+    }
+
+    public function testModuleValidatesIdempotencyTableAndTtlSeconds(): void
+    {
+        try {
+            new DatabaseModule(new InMemoryConnection(), idempotencyTable: 'bad;idem');
+            self::fail('Expected SchemaException for invalid idempotency table name.');
+        } catch (SchemaException) {
+            $this->addToAssertionCount(1);
+        }
+
+        foreach ([0, -10] as $invalidTtl) {
+            try {
+                new DatabaseModule(new InMemoryConnection(), idempotencyTtlSeconds: $invalidTtl);
+                self::fail(sprintf('Expected DatabaseException for invalid idempotency TTL %d.', $invalidTtl));
+            } catch (DatabaseException $e) {
+                self::assertStringContainsString((string) $invalidTtl, $e->getMessage());
+            }
         }
     }
 }
