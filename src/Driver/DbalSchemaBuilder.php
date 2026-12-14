@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhrameCms\Database\Driver;
 
+use Closure;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Schema\AbstractSchemaManager;
@@ -30,8 +31,13 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
 {
     private const int DEFAULT_STRING_LENGTH = 255;
 
+    /**
+     * @param ?Closure(): (Closure(string, DbalException): SchemaException) $failureTrackerFactory
+     *     Optional factory invoked at the start of a schema operation; returns a handler that logs and translates DBAL failures.
+     */
     public function __construct(
         private readonly Connection $connection,
+        private readonly ?Closure $failureTrackerFactory = null,
     ) {}
 
     /**
@@ -51,8 +57,11 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
             throw new SchemaException(sprintf('Cannot drop columns while creating table "%s".', $name));
         }
 
+        $tableName = self::requireNonEmptyIdentifier($blueprint->tableName(), 'table');
+        $onFailure = $this->startFailureTracker();
+        $errorMessage = 'Database schema operation failed.';
+
         try {
-            $tableName = self::requireNonEmptyIdentifier($blueprint->tableName(), 'table');
             $editor = Table::editor()->setQuotedName($tableName);
 
             foreach ($blueprint->columns() as $columnDefinition) {
@@ -72,9 +81,15 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
                 $editor->addForeignKeyConstraint(self::toDbalForeignKey($foreignKeyDefinition));
             }
 
-            $this->connection->createSchemaManager()->createTable($editor->create());
+            $table = $editor->create();
+
+            $errorMessage = 'Database connection failed.';
+            $schemaManager = $this->connection->createSchemaManager();
+
+            $errorMessage = 'Database schema operation failed.';
+            $schemaManager->createTable($table);
         } catch (DbalException $e) {
-            throw new SchemaException($e->getMessage(), (int) $e->getCode(), $e);
+            self::failSchemaOperation($errorMessage, $e, $onFailure);
         }
     }
 
@@ -88,9 +103,13 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
         $callback($blueprint);
 
         $tableName = self::requireNonEmptyIdentifier($blueprint->tableName(), 'table');
+        $onFailure = $this->startFailureTracker();
+        $errorMessage = 'Database connection failed.';
 
         try {
             $schemaManager = $this->connection->createSchemaManager();
+            $errorMessage = 'Database schema operation failed.';
+
             $fromTable = $schemaManager->introspectTableByQuotedName($tableName);
             $editor = $fromTable->edit();
 
@@ -167,7 +186,7 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
                 $schemaManager->alterTable($diff);
             }
         } catch (DbalException $e) {
-            throw new SchemaException($e->getMessage(), (int) $e->getCode(), $e);
+            self::failSchemaOperation($errorMessage, $e, $onFailure);
         }
     }
 
@@ -178,18 +197,26 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
     {
         IdentifierValidator::assertValid($name, 'table');
 
+        $onFailure = $this->startFailureTracker();
+        $errorMessage = 'Database connection failed.';
+
         try {
             $schemaManager = $this->connection->createSchemaManager();
+            $errorMessage = 'Database schema operation failed.';
+
             $matchedTableName = self::findIntrospectedTableName($schemaManager, $name);
 
             if ($matchedTableName === null) {
                 return;
             }
 
+            $errorMessage = 'Database connection failed.';
             $platform = $this->connection->getDatabasePlatform();
+
+            $errorMessage = 'Database schema operation failed.';
             $schemaManager->dropTable($matchedTableName->toSQL($platform));
         } catch (DbalException $e) {
-            throw new SchemaException($e->getMessage(), (int) $e->getCode(), $e);
+            self::failSchemaOperation($errorMessage, $e, $onFailure);
         }
     }
 
@@ -200,12 +227,16 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
     {
         IdentifierValidator::assertValid($name, 'table');
 
+        $onFailure = $this->startFailureTracker();
+        $errorMessage = 'Database connection failed.';
+
         try {
             $schemaManager = $this->connection->createSchemaManager();
+            $errorMessage = 'Database schema operation failed.';
 
             return self::findIntrospectedTableName($schemaManager, $name) !== null;
         } catch (DbalException $e) {
-            throw new SchemaException($e->getMessage(), (int) $e->getCode(), $e);
+            self::failSchemaOperation($errorMessage, $e, $onFailure);
         }
     }
 
@@ -217,10 +248,16 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
         $tableName = self::requireNonEmptyIdentifier($table, 'table');
         IdentifierValidator::assertValid($column, 'column');
 
+        $onFailure = $this->startFailureTracker();
+        $errorMessage = 'Database connection failed.';
+
         try {
-            $columns = $this->connection->createSchemaManager()->introspectTableColumnsByQuotedName($tableName);
+            $schemaManager = $this->connection->createSchemaManager();
+            $errorMessage = 'Database schema operation failed.';
+
+            $columns = $schemaManager->introspectTableColumnsByQuotedName($tableName);
         } catch (DbalException $e) {
-            throw new SchemaException($e->getMessage(), (int) $e->getCode(), $e);
+            self::failSchemaOperation($errorMessage, $e, $onFailure);
         }
 
         foreach ($columns as $dbalColumn) {
@@ -350,6 +387,32 @@ final class DbalSchemaBuilder implements SchemaBuilderInterface
         }
 
         return $editor->create();
+    }
+
+    /**
+     * @return ?Closure(string, DbalException): SchemaException
+     */
+    private function startFailureTracker(): ?Closure
+    {
+        return $this->failureTrackerFactory !== null
+            ? ($this->failureTrackerFactory)()
+            : null;
+    }
+
+    /**
+     * @param ?Closure(string, DbalException): SchemaException $onFailure
+     * @throws SchemaException
+     */
+    private static function failSchemaOperation(
+        string $message,
+        DbalException $e,
+        ?Closure $onFailure,
+    ): never {
+        if ($onFailure !== null) {
+            throw $onFailure($message, $e);
+        }
+
+        throw new SchemaException(DbalCredentialRedactor::redact($e->getMessage()), (int) $e->getCode());
     }
 
     /**

@@ -265,7 +265,7 @@ final class DbalSchemaBuilderTest extends TestCase
 
     public function testTranslatesDbalExceptionsToSchemaException(): void
     {
-        $driverException = new class ('ddl failed') extends AbstractException {};
+        $driverException = new class ('ddl failed on pgsql://app:demo-direct-pass@db.local/app; password=demo-direct-kv', null, 57) extends AbstractException {};
         $dbalException = new DriverException($driverException, new Query('DDL', [], []));
 
         $schemaManager = self::createStub(AbstractSchemaManager::class);
@@ -293,7 +293,13 @@ final class DbalSchemaBuilderTest extends TestCase
                 $call();
                 self::fail('Expected SchemaException.');
             } catch (SchemaException $e) {
+                self::assertSame(57, $e->getCode());
+                self::assertNull($e->getPrevious());
                 self::assertStringContainsString('ddl failed', $e->getMessage());
+                self::assertStringContainsString('pgsql://app:[REDACTED]@db.local/app', $e->getMessage());
+                self::assertStringContainsString('password=[REDACTED]', $e->getMessage());
+                self::assertStringNotContainsString('demo-direct-pass', $e->getMessage());
+                self::assertStringNotContainsString('demo-direct-kv', $e->getMessage());
             }
         }
 
@@ -306,9 +312,15 @@ final class DbalSchemaBuilderTest extends TestCase
         $dropDbal->method('createSchemaManager')->willReturn($dropManager);
         $dropDbal->method('getDatabasePlatform')->willReturn(new SQLitePlatform());
 
-        $this->expectException(SchemaException::class);
-        $this->expectExceptionMessage('ddl failed');
-
-        (new DbalSchemaBuilder($dropDbal))->dropTableIfExists('t');
+        try {
+            (new DbalSchemaBuilder($dropDbal))->dropTableIfExists('t');
+            self::fail('Expected SchemaException.');
+        } catch (SchemaException $e) {
+            self::assertSame(57, $e->getCode());
+            self::assertNull($e->getPrevious());
+            self::assertStringContainsString('ddl failed', $e->getMessage());
+            self::assertStringContainsString('pgsql://app:[REDACTED]@db.local/app', $e->getMessage());
+            self::assertStringNotContainsString('demo-direct-pass', $e->getMessage());
+        }
     }
 }
