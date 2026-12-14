@@ -583,12 +583,18 @@ abstract class DbalDriverIntegrationTestCase extends TestCase
             self::assertSame('idem-1', $e->idempotencyKey());
         }
 
-        // Identical duplicate put inside an active transaction succeeds cleanly (savepoint-safe on PostgreSQL)
+        // Transactional put() works cleanly inside an active transaction (idempotent duplicate + nested savepoint insert)
         $this->connection->transactional(static function () use ($writer, $expected): void {
             $writer->put('actor:1', 'entity.create', 'idem-1', $expected, 'hash-1');
             $writer->put('actor:1', 'entity.create', 'idem-tx', new OperationResult(data: ['in_tx' => true]), 'hash-tx');
         });
         self::assertSame(['in_tx' => true], $reader->get('actor:1', 'entity.create', 'idem-tx', 'hash-tx')?->data);
+
+        // Identical repeated hashless put() within the same second succeeds across all SQL engines (including MariaDB)
+        $hashless = new OperationResult(data: ['hashless' => true]);
+        $writer->put('actor:1', 'entity.create', 'idem-null', $hashless, null);
+        $writer->put('actor:1', 'entity.create', 'idem-null', $hashless, null);
+        self::assertSame(['hashless' => true], $reader->get('actor:1', 'entity.create', 'idem-null', null)?->data);
 
         // Advance clock past TTL: expired entries are not replayed and can be reused + pruned
         $clock->setNow('2026-07-01 10:01:00+00:00');
@@ -597,8 +603,8 @@ abstract class DbalDriverIntegrationTestCase extends TestCase
         $writer->put('actor:1', 'entity.create', 'idem-1', new OperationResult(data: ['reused' => true]), 'hash-2');
         self::assertSame(['reused' => true], $reader->get('actor:1', 'entity.create', 'idem-1', 'hash-2')?->data);
 
-        // actor:2/idem-1 and actor:1/idem-tx are expired; actor:1/idem-1 was refreshed
-        self::assertSame(2, $reader->pruneExpired());
+        // actor:2/idem-1, actor:1/idem-tx, and actor:1/idem-null are expired; actor:1/idem-1 was refreshed
+        self::assertSame(3, $reader->pruneExpired());
         self::assertSame(1, $this->connection->query()->table(DatabaseIdempotencyStore::DEFAULT_TABLE)->count());
     }
 

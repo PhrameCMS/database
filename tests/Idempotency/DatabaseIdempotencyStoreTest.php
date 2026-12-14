@@ -389,8 +389,47 @@ final class DatabaseIdempotencyStoreTest extends TestCase
         });
         $alwaysFailStore = new DatabaseIdempotencyStore($alwaysFailConn, $clock, ttlSeconds: 3600);
 
-        $this->expectException(UniqueConstraintViolationException::class);
-        $alwaysFailStore->put('actor:1', 'config.set', 'never-inserted', new OperationResult(data: []), 'hash-x');
+        try {
+            $alwaysFailStore->put('actor:1', 'config.set', 'never-inserted', new OperationResult(data: []), 'hash-x');
+            self::fail('Expected UniqueConstraintViolationException after exhausting insert retries.');
+        } catch (UniqueConstraintViolationException) {
+            $this->addToAssertionCount(1);
+        }
+
+        // Case 5: Exhausting conditional UPDATE retries on an expired row throws DatabaseException instead of silent return
+        $inner->query()->table(DatabaseIdempotencyStore::DEFAULT_TABLE)->insert([
+            'actor_id' => 'actor:1',
+            'operation' => 'config.set',
+            'idempotency_key' => 'race-exhausted',
+            'input_hash' => 'hash-old',
+            'result_json' => '{"data":{"old":true},"dry_run":false}',
+            'created_at' => '2026-05-01 08:00:00',
+            'expires_at' => '2026-05-01 09:00:00',
+        ]);
+
+        $zeroUpdateConn = $this->createRacingConnection($inner, updateReturnOverride: 0);
+        $zeroUpdateStore = new DatabaseIdempotencyStore($zeroUpdateConn, $clock, ttlSeconds: 3600);
+
+        try {
+            $zeroUpdateStore->put('actor:1', 'config.set', 'race-exhausted', new OperationResult(data: ['new' => true]), 'hash-new');
+            self::fail('Expected DatabaseException when conditional UPDATE retries are exhausted.');
+        } catch (DatabaseException $e) {
+            self::assertStringContainsString('after 3 attempts', $e->getMessage());
+        }
+
+        // Case 6: MySQL/MariaDB 0-affected-row no-op UPDATE for identical hashless put() succeeds cleanly
+        $inner->query()->table(DatabaseIdempotencyStore::DEFAULT_TABLE)->insert([
+            'actor_id' => 'actor:1',
+            'operation' => 'config.set',
+            'idempotency_key' => 'hashless-noop',
+            'input_hash' => null,
+            'result_json' => '{"data":{"same":true},"dry_run":false,"diff":null,"target":null,"before_hash":null,"after_hash":null,"meta":[]}',
+            'created_at' => '2026-05-01 10:00:00',
+            'expires_at' => '2026-05-01 11:00:00',
+        ]);
+
+        $zeroUpdateStore->put('actor:1', 'config.set', 'hashless-noop', new OperationResult(data: ['same' => true]), null);
+        self::assertSame(['same' => true], $store->get('actor:1', 'config.set', 'hashless-noop', null)?->data);
     }
 
     public function testCorruptPayloadAndUnencodableResultThrowDatabaseException(): void
@@ -682,8 +721,9 @@ final class DatabaseIdempotencyStoreTest extends TestCase
         ConnectionInterface $inner,
         ?Closure $onInsert = null,
         ?Closure $onUpdate = null,
+        ?int $updateReturnOverride = null,
     ): ConnectionInterface {
-        return new class ($inner, $onInsert, $onUpdate) implements ConnectionInterface {
+        return new class ($inner, $onInsert, $onUpdate, $updateReturnOverride) implements ConnectionInterface {
             /**
              * @param ?Closure(): void $onInsert
              * @param ?Closure(): void $onUpdate
@@ -692,6 +732,7 @@ final class DatabaseIdempotencyStoreTest extends TestCase
                 private readonly ConnectionInterface $inner,
                 private readonly ?Closure $onInsert,
                 private readonly ?Closure $onUpdate,
+                private readonly ?int $updateReturnOverride,
             ) {}
 
             public function driverName(): string
@@ -751,7 +792,7 @@ final class DatabaseIdempotencyStoreTest extends TestCase
 
             public function query(): QueryBuilderInterface
             {
-                return new class ($this->inner->query(), $this->onInsert, $this->onUpdate) implements QueryBuilderInterface {
+                return new class ($this->inner->query(), $this->onInsert, $this->onUpdate, $this->updateReturnOverride) implements QueryBuilderInterface {
                     /**
                      * @param ?Closure(): void $onInsert
                      * @param ?Closure(): void $onUpdate
@@ -760,6 +801,7 @@ final class DatabaseIdempotencyStoreTest extends TestCase
                         private readonly QueryBuilderInterface $inner,
                         private readonly ?Closure $onInsert,
                         private readonly ?Closure $onUpdate,
+                        private readonly ?int $updateReturnOverride,
                     ) {}
 
                     public function table(string $table): self
@@ -846,6 +888,10 @@ final class DatabaseIdempotencyStoreTest extends TestCase
                     {
                         if ($this->onUpdate !== null) {
                             ($this->onUpdate)();
+                        }
+
+                        if ($this->updateReturnOverride !== null) {
+                            return $this->updateReturnOverride;
                         }
 
                         return $this->inner->update($values);

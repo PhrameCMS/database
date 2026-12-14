@@ -26,7 +26,7 @@ final class DatabaseIdempotencyStore implements IdempotencyStoreInterface
 
     private const string DATETIME_FORMAT = 'Y-m-d H:i:s';
 
-    private const int MAX_PUT_ATTEMPTS = 2;
+    private const int MAX_PUT_ATTEMPTS = 3;
 
     private readonly ClockInterface $clock;
 
@@ -133,6 +133,13 @@ final class DatabaseIdempotencyStore implements IdempotencyStoreInterface
                 }
             }
         }
+
+        throw new DatabaseException(sprintf(
+            'Unable to store idempotency record for operation "%s" and key "%s" after %d attempts due to concurrent modifications.',
+            $operation,
+            $key,
+            self::MAX_PUT_ATTEMPTS,
+        ));
     }
 
     /**
@@ -220,7 +227,15 @@ final class DatabaseIdempotencyStore implements IdempotencyStoreInterface
             ->andWhere('input_hash', 'IS NULL')
             ->update($payload);
 
-        return $updated > 0;
+        if ($updated > 0) {
+            return true;
+        }
+
+        // MySQL/MariaDB reports 0 affected rows when column values are unchanged;
+        // verify whether the hashless row still exists before retrying.
+        $afterUpdate = $this->findRow($actorId, $operation, $key, includeResult: false);
+
+        return $afterUpdate !== null && self::extractNullableString($afterUpdate, 'input_hash') === null;
     }
 
     /**
